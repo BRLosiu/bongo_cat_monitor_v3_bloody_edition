@@ -1,0 +1,98 @@
+{
+  "skin_name": "stock",
+  "conversion_date": "C:\\Users\\ianku\\Desktop\\ESP32 projects\\projects\\bongo cat\\bongo_cat_V2",
+  "total_converted": 15,
+  "total_expected": 15,
+  "files": [
+    {
+      "category": "body",
+      "file": "standardbody1.png",
+      "size": 12304,
+      "status": "success"
+    },
+    {
+      "category": "body",
+      "file": "bodyeartwitch.png",
+      "size": 12304,
+      "status": "success"
+    },
+    {
+      "category": "face",
+      "file": "stock_face.png",
+      "size": 12304,
+      "status": "success"
+    },
+    {
+      "category": "face",
+      "file": "happy_face.png",
+      "size": 12304,
+      "status": "success"
+    },
+    {
+      "category": "face",
+      "file": "blink_face.png",
+      "size": 12304,
+      "status": "success"
+    },
+    {
+      "category": "face",
+      "file": "sleepy_face.png",
+      "size": 12304,
+      "status": "success"
+    },
+    {
+      "category": "paws",
+      "file": "leftpawdown.png",
+      "size": 12304,
+      "status": "success"
+    },
+    {
+      "category": "paws",
+      "file": "rightpawdown.png",
+      "size": 12304,
+      "status": "success"
+    },
+    {
+      "category": "paws",
+      "file": "twopawsup.png",
+      "size": 12304,
+      "status": "success"
+    },
+    {
+      "category": "effects",
+      "file": "left_click_effect.png",
+      "size": 12304,
+      "status": "success"
+    },
+    {
+      "category": "effects",
+      "file": "right_click_effect.png",
+      "size": 12304,
+      "status": "success"
+    },
+    {
+      "category": "effects",
+      "file": "sleepy1.png",
+      "size": 12304,
+      "status": "success"
+    },
+    {
+      "category": "effects",
+      "file": "sleepy2.png",
+      "size": 12304,
+      "status": "success"
+    },
+    {
+      "category": "effects",
+      "file": "sleepy3.png",
+      "size": 12304,
+      "status": "success"
+    },
+    {
+      "category": "table",
+      "file": "table1.png",
+      "size": 12304,
+      "status": "success"
+    }
+  ]
+}
