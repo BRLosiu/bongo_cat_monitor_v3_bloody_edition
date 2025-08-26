@@ -9,6 +9,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // Serial communication (to be implemented)
   getSerialPorts: () => ipcRenderer.invoke('get-serial-ports'),
+  getAvailablePorts: () => ipcRenderer.invoke('get-serial-ports'),
+  connect: (port) => ipcRenderer.invoke('connect-to-device', port),
+  disconnect: () => ipcRenderer.invoke('disconnect-device'),
   connectToDevice: (port) => ipcRenderer.invoke('connect-to-device', port),
   disconnectDevice: () => ipcRenderer.invoke('disconnect-device'),
   sendSerialData: (data) => ipcRenderer.invoke('send-serial-data', data),
@@ -30,6 +33,18 @@ contextBridge.exposeInMainWorld('electronAPI', {
   saveSettings: (settings) => ipcRenderer.invoke('save-settings', settings),
   resetSettings: () => ipcRenderer.invoke('reset-settings'),
   
+  // Skin upload and management
+  uploadSkin: (options) => ipcRenderer.invoke('upload-skin', options),           // Legacy ZIP upload
+  uploadTransferFile: (options) => ipcRenderer.invoke('upload-transfer-file', options), // New JSON upload
+  getUploadedSkins: () => ipcRenderer.invoke('get-uploaded-skins'),
+  getAvailableSkins: () => ipcRenderer.invoke('get-available-skins'),
+  applySkin: (skinName) => ipcRenderer.invoke('apply-skin', skinName),
+  resetToStock: () => ipcRenderer.invoke('reset-to-stock'),
+  clearAllSkins: () => ipcRenderer.invoke('clear-all-skins'),
+  loadSkin: (skinName) => ipcRenderer.invoke('load-skin', skinName),
+  getSkinPreview: (skinName) => ipcRenderer.invoke('get-skin-preview', skinName),
+  deleteSkin: (skinName) => ipcRenderer.invoke('delete-skin', skinName),
+  
   // Manual WPM testing for fallback mode
 
 
@@ -41,6 +56,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   onTypingStats: (callback) => ipcRenderer.on('typing-stats', callback),
   onKeyboardFallback: (callback) => ipcRenderer.on('keyboard-fallback', callback),
   onShowSettings: (callback) => ipcRenderer.on('show-settings', callback),
+  onUploadProgress: (callback) => ipcRenderer.on('upload-progress', callback),
 
   // Remove listeners
   removeAllListeners: (channel) => ipcRenderer.removeAllListeners(channel)

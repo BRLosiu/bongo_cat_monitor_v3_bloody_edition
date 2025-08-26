@@ -1,0 +1,4 @@
+# Python Skin Converter Requirements
+# Install with: pip install -r requirements_converter.txt
+
+Pillow>=10.0.0  # Image processing (PNG to RGB565A8 conversion)

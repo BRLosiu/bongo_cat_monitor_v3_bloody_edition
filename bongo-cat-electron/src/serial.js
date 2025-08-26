@@ -281,23 +281,52 @@ class ESP32SerialManager {
     }
 
     /**
-     * Send combined stats to ESP32 using original engine.py protocol
+     * Send combined stats to ESP32 using new enhanced protocol
      */
     async sendCombinedStats(systemStats, typingStats) {
         try {
-            const cpu = Math.round(systemStats.cpu || 0);
-            const ram = Math.round(systemStats.memory || 0);
             const wpm = Math.round(typingStats.wpm || 0);
             
-            // Use original engine.py format: STATS:CPU:X,RAM:Y,WPM:Z
-            const statsCommand = `STATS:CPU:${cpu},RAM:${ram},WPM:${wpm}`;
-            await this.sendCommand(statsCommand);
+            // For now, send WPM using legacy format to maintain functionality
+            // TODO: Replace with dynamic stats system in Phase 2
+            const wmpCommand = `WPM:${wpm}`;
+            await this.sendCommand(wmpCommand);
             
-            // Send animation commands based on WPM
+            // Send animation commands based on WPM  
             await this.sendAnimationCommands(wpm, typingStats.isActive || false);
             
         } catch (error) {
             console.error('Failed to send combined stats:', error);
+        }
+    }
+
+    /**
+     * Configure dynamic stats display on ESP32
+     * @param {Array} selectedStats - Array of stat names to display
+     */
+    async sendStatsConfiguration(selectedStats) {
+        try {
+            const config = selectedStats.join(',');
+            await this.sendCommand(`STATS_CONFIG:${config}`);
+            console.log('📊 Sent stats configuration:', config);
+        } catch (error) {
+            console.error('Failed to send stats configuration:', error);
+        }
+    }
+
+    /**
+     * Send dynamic stats data to ESP32
+     * @param {Object} statsData - Object containing stat values
+     */
+    async sendDynamicStats(statsData) {
+        try {
+            const values = Object.values(statsData).map(val => 
+                typeof val === 'number' ? Math.round(val * 10) / 10 : val
+            );
+            const data = values.join(',');
+            await this.sendCommand(`STATS_DATA:${data}`);
+        } catch (error) {
+            console.error('Failed to send dynamic stats:', error);
         }
     }
 

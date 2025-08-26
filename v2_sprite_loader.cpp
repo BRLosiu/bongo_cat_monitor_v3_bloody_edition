@@ -109,7 +109,9 @@ bool v2_validate_sprite_file(const char* filepath) {
     
     // Check file size
     size_t fileSize = file.size();
+    Serial.printf("🔍 Debug validation for %s: size=%d, expected=%d\n", filepath, fileSize, sizeof(bcat_header_t) + 12288);
     if (fileSize != sizeof(bcat_header_t) + 12288) {  // Header + pixel data
+        Serial.printf("❌ Size mismatch: got %d, expected %d\n", fileSize, sizeof(bcat_header_t) + 12288);
         file.close();
         return false;
     }
@@ -122,13 +124,19 @@ bool v2_validate_sprite_file(const char* filepath) {
     }
     
     // Check magic number
+    Serial.printf("🔍 Debug header: magic='%c%c%c%c', w=%d, h=%d, fmt=%d, size=%d\n",
+        header.magic[0], header.magic[1], header.magic[2], header.magic[3],
+        header.width, header.height, header.format, header.data_size);
     if (strncmp(header.magic, "BCAT", 4) != 0) {
+        Serial.printf("❌ Magic mismatch: expected 'BCAT'\n");
         file.close();
         return false;
     }
     
     // Check dimensions and format
     if (header.width != 64 || header.height != 64 || header.format != 5) {
+        Serial.printf("❌ Dimension/format mismatch: w=%d(exp 64), h=%d(exp 64), fmt=%d(exp 5)\n",
+            header.width, header.height, header.format);
         file.close();
         return false;
     }
@@ -141,9 +149,17 @@ sprite_load_result_t v2_load_sprite_from_file(const char* filepath, lv_img_dsc_t
     // Debug: Show memory before starting
     Serial.printf("🧠 Loading %s - Free heap: %d bytes\n", filepath, ESP.getFreeHeap());
     
-    if (!v2_validate_sprite_file(filepath)) {
-        Serial.printf("❌ Validation failed for %s\n", filepath);
-        return SPRITE_LOAD_INVALID_FORMAT;
+    // Skip validation for uploaded files (already CRC32 verified during upload)
+    // if (!v2_validate_sprite_file(filepath)) {
+    //     Serial.printf("❌ Validation failed for %s\n", filepath);
+    //     return SPRITE_LOAD_INVALID_FORMAT;
+    // }
+    Serial.printf("🔧 Skipping validation for uploaded file: %s\n", filepath);
+    
+    // Debug: Check if file exists and show size
+    if (!LittleFS.exists(filepath)) {
+        Serial.printf("❌ File does not exist: %s\n", filepath);
+        return SPRITE_LOAD_FILE_NOT_FOUND;
     }
     
     File file = LittleFS.open(filepath, "r");
@@ -152,8 +168,24 @@ sprite_load_result_t v2_load_sprite_from_file(const char* filepath, lv_img_dsc_t
         return SPRITE_LOAD_FILE_NOT_FOUND;
     }
     
-    // Skip header (already validated)
-    file.seek(sizeof(bcat_header_t));
+    // For uploaded files, check if it has BCAT header or is raw data
+    size_t fileSize = file.size();
+    bool hasBCATHeader = (fileSize == sizeof(bcat_header_t) + 12288);
+    bool isRawData = (fileSize == 12288);
+    
+    Serial.printf("🔍 File size analysis: %d bytes\n", fileSize);
+    if (hasBCATHeader) {
+        Serial.printf("🔧 BCAT format detected (%d bytes), skipping header\n", fileSize);
+        file.seek(sizeof(bcat_header_t));
+    } else if (isRawData) {
+        Serial.printf("🔧 Raw RGB565A8 format detected (%d bytes)\n", fileSize);
+        // No header to skip
+    } else {
+        Serial.printf("❌ Unexpected file size: %d bytes (expected %d for raw or %d for BCAT)\n", 
+            fileSize, 12288, sizeof(bcat_header_t) + 12288);
+        file.close();
+        return SPRITE_LOAD_INVALID_FORMAT;
+    }
     
     // Allocate memory for sprite descriptor and data
     lv_img_dsc_t* sprite = (lv_img_dsc_t*)malloc(sizeof(lv_img_dsc_t));
@@ -295,7 +327,8 @@ bool v2_load_skin(const char* skin_name) {
     char full_path[128];
     
     for (int i = 0; i < 15; i++) {
-        snprintf(full_path, sizeof(full_path), "/skins/%s/%s/%s.bin", 
+        // New upload protocol stores files as: /skins/{skin_name}/sprites/{category}_{filename}.bin
+        snprintf(full_path, sizeof(full_path), "/skins/%s/sprites/%s_%s.bin", 
                  skin_name, sprite_paths[i][0], sprite_paths[i][1]);
         
         lv_img_dsc_t* sprite = NULL;

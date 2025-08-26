@@ -39,11 +39,14 @@ class SystemMonitor {
             console.log(`Starting system monitoring with ${interval}ms interval`);
 
             // Get initial system info
+            console.log('📊 SystemMonitor: Getting initial stats...');
             await this.updateSystemStats();
 
             // Start monitoring loop
+            console.log(`📊 SystemMonitor: Starting interval loop every ${this.updateInterval}ms`);
             this.monitoringInterval = setInterval(async () => {
                 try {
+                    console.log('📊 SystemMonitor: Running monitoring loop...');
                     await this.updateSystemStats();
                 } catch (error) {
                     console.error('Error in monitoring loop:', error);
@@ -51,6 +54,7 @@ class SystemMonitor {
             }, this.updateInterval);
 
             this.isMonitoring = true;
+            console.log('📊 SystemMonitor: isMonitoring set to true');
             console.log('System monitoring started successfully');
             
             return { success: true };
@@ -117,6 +121,7 @@ class SystemMonitor {
             };
 
             // Emit stats update
+            console.log('📊 SystemMonitor emitting system-stats:', this.lastStats);
             this.eventEmitter.emit('system-stats', this.lastStats);
 
             return this.lastStats;

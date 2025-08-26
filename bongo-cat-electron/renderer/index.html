@@ -13,7 +13,7 @@
         <!-- Header -->
         <header class="app-header">
             <div class="logo">
-                <h1>🐱 Bongo Cat</h1>
+                <h1>Bongo Cat</h1>
                 <p class="subtitle">ESP32 Desktop Companion</p>
             </div>
             <div class="status-indicator" id="connectionStatus">
@@ -26,7 +26,7 @@
         <main class="app-main">
             <!-- Connection Section -->
             <section class="card">
-                <h2>📡 Device Connection</h2>
+                <h2>Device Connection</h2>
                 <div class="connection-controls">
                     <select id="portSelect" class="port-select">
                         <option value="">Select ESP32 Port...</option>
@@ -41,7 +41,7 @@
 
             <!-- Stats Section -->
             <section class="card">
-                <h2>📊 Live Stats</h2>
+                <h2>Live Stats</h2>
                 <div class="stats-grid">
                     <div class="stat-item">
                         <label>Typing Speed</label>
@@ -64,48 +64,87 @@
 
             <!-- Controls Section -->
             <section class="card">
-                <h2>⚙️ Controls</h2>
+                <h2>Controls</h2>
                 <div class="control-buttons">
                     <button id="settingsBtn" class="btn btn-secondary">
-                        🔧 Display Settings
+                        Display Settings
                     </button>
                 </div>
             </section>
 
-            <!-- Skin Selection Section (V2) -->
-            <section class="card">
-                <h2>🎨 Appearance</h2>
-                <div class="skin-controls">
-                    <div class="skin-selector">
-                        <label for="skinSelect">Current Skin:</label>
-                        <select id="skinSelect" class="skin-select">
-                            <option value="stock">Stock (Default)</option>
-                        </select>
-                        <button id="applySkinBtn" class="btn btn-primary">Apply Skin</button>
-                    </div>
-                    <div class="skin-status" id="skinStatus">
-                        <span class="skin-info">Using compiled sprites</span>
-                    </div>
-                    <div class="skin-actions">
-                        <button id="refreshSkinsBtn" class="btn btn-secondary">
-                            🔄 Refresh Skins
-                        </button>
-                        <button id="resetToStockBtn" class="btn btn-outline">
-                            🏠 Reset to Stock
-                        </button>
+            <!-- Skin Manager -->
+            <section class="card skin-manager-card">
+                <h2>Skin Manager</h2>
+                
+                <!-- Current Active Skin -->
+                <div class="active-skin-section">
+                    <h3>Active Skin</h3>
+                    <div class="active-skin-display">
+                        <div class="skin-preview-container">
+                            <div class="skin-preview-image" id="activeSkinPreview">
+                                <div class="preview-placeholder">No preview available</div>
+                            </div>
+                        </div>
+                        <div class="skin-details">
+                            <div class="skin-name" id="currentSkinName">Stock (Default)</div>
+                            <div class="skin-info">Currently loaded on device</div>
+                            <button id="resetToStockBtn" class="btn btn-secondary">
+                                Reset to Stock
+                            </button>
+                        </div>
                     </div>
                 </div>
-            </section>
 
-            <!-- Skin Upload Section (Coming Soon) -->
-            <section class="card">
-                <h2>📤 Skin Upload</h2>
-                <div class="upload-placeholder">
-                    <div class="placeholder-content">
-                        <div class="placeholder-icon">🚧</div>
-                        <h3>Coming Soon</h3>
-                        <p>Serial skin upload functionality will be implemented here.</p>
-                        <p class="placeholder-details">Upload custom skins via serial connection to your ESP32.</p>
+                <!-- Available Skins -->
+                <div class="available-skins-section">
+                    <div class="section-header">
+                        <h3>Available Skins</h3>
+                        <div class="section-actions">
+                            <button id="refreshUploadedBtn" class="btn btn-outline">
+                                Refresh
+                            </button>
+                            <input type="file" id="transferFileInput" accept=".json,application/json" style="display: none;">
+                            <button id="selectTransferFileBtn" class="btn btn-primary">
+                                Upload New Skin
+                            </button>
+                        </div>
+                    </div>
+                    
+                    <!-- Upload Progress -->
+                    <div class="upload-progress" id="uploadProgress" style="display: none;">
+                        <div class="progress-header">
+                            <span class="progress-label">Uploading...</span>
+                            <span class="progress-percentage">0%</span>
+                        </div>
+                        <div class="progress-bar">
+                            <div class="progress-fill" id="progressFill"></div>
+                        </div>
+                        <div class="progress-details">
+                            <span id="progressMessage">Preparing upload...</span>
+                            <button id="cancelUploadBtn" class="btn btn-outline btn-small">Cancel</button>
+                        </div>
+                    </div>
+
+                    <!-- File Selection Status -->
+                    <div class="file-selection-status" id="fileSelectionStatus" style="display: none;">
+                        <span id="selectedTransferFileName" class="selected-file">No file selected</span>
+                        <button id="uploadTransferBtn" class="btn btn-success" disabled>
+                            Upload to Device
+                        </button>
+                    </div>
+
+                    <!-- Upload Status -->
+                    <div class="upload-status" id="uploadStatus"></div>
+                    
+                    <!-- Skins Grid -->
+                    <div class="skins-grid" id="uploadedSkinsList">
+                        <div class="no-skins">No custom skins uploaded yet</div>
+                    </div>
+                    
+                    <div class="section-footer">
+                        <button id="clearSkinsBtn" class="btn btn-outline btn-danger">
+                            Clear All Skins
+                        </button>
                     </div>
                 </div>
             </section>
@@ -119,11 +158,11 @@
         <div class="modal" id="settingsModal">
             <div class="modal-content">
                 <div class="modal-header">
-                    <h2>⚙️ Settings</h2>
+                    <h2>Settings</h2>
                     <button class="modal-close" id="closeSettings">&times;</button>
                 </div>
                 <div class="modal-body">
-                    <h3>📺 Display Settings</h3>
+                    <h3>Display Settings</h3>
                     <div class="settings-section">
                         <div class="setting-group">
                             <label for="showCpu">Show CPU Usage</label>
@@ -150,7 +189,7 @@
                         </div>
                     </div>
                     
-                    <h3>😴 Sleep Settings</h3>
+                    <h3>Sleep Settings</h3>
                     <div class="settings-section">
                         <div class="setting-group">
                             <label for="sleepTimeout">Cat Sleep Timeout (minutes)</label>

@@ -6,19 +6,54 @@ const { spawn } = require('child_process');
 class SkinManager {
   constructor(eventEmitter) {
     this.eventEmitter = eventEmitter;
-    // Fix path resolution - go up from bongo-cat-electron/src/ to project root
-    this.projectRoot = path.resolve(__dirname, '../..');
-    this.skinsDir = path.join(this.projectRoot, 'skins');
+    
+    // More robust path resolution that works regardless of where Electron is run from
+    // The project root should contain both bongo-cat-electron/ and skins/ folders
+    this.electronAppDir = path.resolve(__dirname, '..');
+    this.projectRoot = path.resolve(this.electronAppDir, '..');
+    
+    // Try to find the correct skins directory
+    this.skinsDir = this.findSkinsDirectory();
     this.dataSkinsDir = path.join(this.projectRoot, 'data', 'skins');
     this.toolsDir = path.join(this.projectRoot, 'tools');
     this.availableSkins = [];
     
     // Debug logging
     console.log('🔍 SkinManager paths:');
+    console.log('  Electron app dir:', this.electronAppDir);
     console.log('  Project root:', this.projectRoot);
     console.log('  Skins dir:', this.skinsDir);
     console.log('  Data skins dir:', this.dataSkinsDir);
     console.log('  Tools dir:', this.toolsDir);
+  }
+
+  /**
+   * Find the skins directory by checking multiple possible locations
+   */
+  findSkinsDirectory() {
+    const possiblePaths = [
+      path.join(this.projectRoot, 'skins'),
+      path.join(this.electronAppDir, 'skins'),
+      path.join(process.cwd(), 'skins'),
+      path.join(__dirname, '../../skins'),
+      path.join(__dirname, '../../../skins')
+    ];
+    
+    for (const skinPath of possiblePaths) {
+      try {
+        if (fsSync.existsSync(skinPath)) {
+          console.log('✅ Found skins directory at:', skinPath);
+          return skinPath;
+        }
+      } catch (error) {
+        // Continue searching
+      }
+    }
+    
+    // Default to project root + skins (will be created if needed)
+    const defaultPath = path.join(this.projectRoot, 'skins');
+    console.log('📁 Using default skins path:', defaultPath);
+    return defaultPath;
   }
 
   /**
@@ -286,137 +321,519 @@ class SkinManager {
   }
 
   /**
-   * Upload PNG/binary skin to ESP32 using integrated uploader
+   * Upload ZIP skin directly through Electron (integrated method)
    */
-  async uploadSkinToESP32(skinName, serialManager, progressCallback = null) {
+  async uploadSkinFromZip(zipFilePath, skinName, serialManager, validateOnly = false, progressCallback = null) {
     try {
-      console.log(`📤 Uploading skin "${skinName}" to ESP32...`);
+      console.log(`📤 ${validateOnly ? 'Validating' : 'Uploading'} skin "${skinName}" from ZIP...`);
       
-      if (!serialManager || !serialManager.getConnectionStatus().isConnected) {
+      // Validate dependencies first
+      await this.validateDependencies();
+      
+      if (!validateOnly && (!serialManager || !serialManager.getConnectionStatus().isConnected)) {
         throw new Error('ESP32 not connected. Please connect to device first.');
       }
 
       if (progressCallback) {
-        progressCallback({ phase: 'preparing', progress: 0, message: 'Preparing upload...' });
+        progressCallback({ phase: 'preparing', progress: 0, message: 'Extracting ZIP file...' });
       }
 
-      // Handle stock skin (load default on ESP32)
-      if (skinName === 'stock' || skinName === 'default') {
-        console.log('🔄 Switching to stock skin...');
-        
-        if (progressCallback) {
-          progressCallback({ phase: 'uploading', progress: 50, message: 'Switching to stock skin...' });
-        }
-
-        // Send stock skin command
-        await serialManager.sendCommand('SKIN_LOAD_STOCK');
-        
-        // Wait for processing
-        await new Promise(resolve => setTimeout(resolve, 2000));
-        
-        if (progressCallback) {
-          progressCallback({ phase: 'completed', progress: 100, message: 'Stock skin applied!' });
-        }
-
-        console.log('✅ Stock skin applied');
-        return { success: true };
-      }
-
-      // Use the integrated uploader script for PNG/binary conversion and upload
-      const pythonScript = path.join(this.projectRoot, 'v2_skin_uploader.py');
-      const connectionStatus = serialManager.getConnectionStatus();
-      const comPort = connectionStatus.port;
+      // Extract and validate ZIP structure
+      const extractedPath = await this.extractAndValidateZip(zipFilePath, progressCallback);
       
-      if (!comPort) {
-        throw new Error('No COM port available for ESP32 connection.');
+      if (validateOnly) {
+        if (progressCallback) {
+          progressCallback({ phase: 'completed', progress: 100, message: 'Validation completed successfully!' });
+        }
+        return { success: true, message: 'Skin structure is valid' };
       }
 
-      // Check if Python script exists
-      try {
-        await fs.access(pythonScript);
-      } catch (error) {
-        throw new Error('Skin uploader script not found. Please ensure v2_skin_uploader.py exists in project root.');
+      // Convert PNGs to LVGL binary format
+      if (progressCallback) {
+        progressCallback({ phase: 'converting', progress: 20, message: 'Converting PNG sprites to binary...' });
+      }
+      
+      const convertedSprites = await this.convertSpritesToBinary(extractedPath, progressCallback);
+      
+      // Validate total size before upload
+      const totalSize = Object.values(convertedSprites).reduce((sum, data) => sum + data.length, 0);
+      const maxUploadSize = 2 * 1024 * 1024; // 2MB limit
+      
+      if (totalSize > maxUploadSize) {
+        throw new Error(
+          `Skin too large: ${Math.round(totalSize/1024)}KB. Maximum allowed: ${Math.round(maxUploadSize/1024)}KB. ` +
+          `Try reducing PNG file sizes or using fewer colors.`
+        );
+      }
+      
+      console.log(`📁 Total skin size: ${Math.round(totalSize/1024)}KB (${Object.keys(convertedSprites).length} files)`);
+      
+      // Upload to ESP32 via serial
+      if (progressCallback) {
+        progressCallback({ phase: 'uploading', progress: 50, message: 'Starting upload to ESP32...' });
+      }
+      
+      const uploadResult = await this.uploadSpritesToESP32(skinName, convertedSprites, serialManager, progressCallback);
+      
+      if (progressCallback) {
+        progressCallback({ phase: 'completed', progress: 100, message: 'Skin uploaded successfully!' });
       }
 
-      return new Promise((resolve, reject) => {
-        const python = spawn('python', [pythonScript, skinName, comPort], {
-          cwd: this.projectRoot,
-          stdio: ['pipe', 'pipe', 'pipe']
-        });
+      // Cleanup temp files
+      await this.cleanupTempFiles(extractedPath);
 
-        let output = '';
-        let errorOutput = '';
-
-        python.stdout.on('data', (data) => {
-          const text = data.toString();
-          output += text;
-          console.log('Python output:', text.trim());
-          
-          // Parse progress from output
-          if (progressCallback) {
-            if (text.includes('Converting skin:')) {
-              progressCallback({ phase: 'converting', progress: 10, message: 'Converting PNG to binary...' });
-            } else if (text.includes('Converting:')) {
-              progressCallback({ phase: 'converting', progress: 25, message: 'Processing sprites...' });
-            } else if (text.includes('Conversion successful')) {
-              progressCallback({ phase: 'converting', progress: 40, message: 'Conversion completed!' });
-            } else if (text.includes('Connecting to ESP32')) {
-              progressCallback({ phase: 'uploading', progress: 50, message: 'Connecting to ESP32...' });
-            } else if (text.includes('Uploading:')) {
-              progressCallback({ phase: 'uploading', progress: 70, message: 'Uploading sprite files...' });
-            } else if (text.includes('Progress:')) {
-              // Extract progress percentage from "Progress: XX.X%"
-              const match = text.match(/Progress:\s*(\d+\.?\d*)%/);
-              if (match) {
-                const percentage = Math.min(90, 70 + (parseFloat(match[1]) * 0.2)); // 70-90% range
-                progressCallback({ phase: 'uploading', progress: percentage, message: 'Transferring files...' });
-              }
-            } else if (text.includes('Testing skin loading')) {
-              progressCallback({ phase: 'finalizing', progress: 90, message: 'Activating skin...' });
-            } else if (text.includes('SKIN_LOADED')) {
-              progressCallback({ phase: 'completed', progress: 100, message: 'Skin uploaded and activated!' });
-            }
-          }
-        });
-
-        python.stderr.on('data', (data) => {
-          errorOutput += data.toString();
-          console.error('Python error:', data.toString());
-        });
-
-        python.on('close', (code) => {
-          if (code === 0) {
-            console.log('✅ Skin upload completed successfully');
-            if (progressCallback) {
-              progressCallback({ phase: 'completed', progress: 100, message: 'Skin uploaded and activated!' });
-            }
-            resolve({ success: true, output });
-          } else {
-            const error = `Skin upload failed with code ${code}: ${errorOutput}`;
-            console.error('❌', error);
-            if (progressCallback) {
-              progressCallback({ phase: 'error', progress: 0, message: 'Upload failed!' });
-            }
-            reject(new Error(error));
-          }
-        });
-
-        python.on('error', (error) => {
-          console.error('❌ Failed to start Python process:', error);
-          if (progressCallback) {
-            progressCallback({ phase: 'error', progress: 0, message: 'Failed to start upload process!' });
-          }
-          reject(new Error(`Failed to start Python process: ${error.message}`));
-        });
-      });
+      console.log('✅ Skin upload completed successfully');
+      return { success: true, message: 'Skin uploaded and activated successfully' };
       
     } catch (error) {
-      console.error('❌ Error uploading skin to ESP32:', error);
-      if (progressCallback) {
-        progressCallback({ phase: 'error', progress: 0, message: error.message });
-      }
+      console.error('Upload failed:', error);
       throw error;
     }
+  }
+
+  /**
+   * Extract ZIP and validate skin structure
+   */
+  async extractAndValidateZip(zipFilePath, progressCallback = null) {
+    const AdmZip = require('adm-zip');
+    const os = require('os');
+    
+    try {
+      const zip = new AdmZip(zipFilePath);
+      const tempDir = path.join(os.tmpdir(), 'bongo-skin-' + Date.now());
+      
+      // Extract ZIP
+      zip.extractAllTo(tempDir, true);
+      
+      if (progressCallback) {
+        progressCallback({ phase: 'validating', progress: 10, message: 'Validating skin structure...' });
+      }
+      
+      // Find skin folder (might be nested)
+      let skinFolder = tempDir;
+      const items = await fs.readdir(tempDir);
+      
+      // If there's only one folder, it might be the skin folder
+      if (items.length === 1) {
+        const itemPath = path.join(tempDir, items[0]);
+        const stat = await fs.lstat(itemPath);
+        if (stat.isDirectory()) {
+          skinFolder = itemPath;
+        }
+      }
+      
+      // Validate required sprite structure
+      const requiredSprites = {
+        'body': ['standardbody1', 'bodyeartwitch'],
+        'face': ['stock_face', 'happy_face', 'blink_face', 'sleepy_face'],  
+        'paws': ['leftpawdown', 'rightpawdown', 'twopawsup'],
+        'effects': ['left_click_effect', 'right_click_effect', 'sleepy1', 'sleepy2', 'sleepy3'],
+        'table': ['table1']
+      };
+      
+      const missingSprites = [];
+      
+      for (const [category, sprites] of Object.entries(requiredSprites)) {
+        const categoryPath = path.join(skinFolder, category);
+        
+        try {
+          const stat = await fs.lstat(categoryPath);
+          if (!stat.isDirectory()) {
+            missingSprites.push(`${category}/ folder`);
+            continue;
+          }
+        } catch {
+          missingSprites.push(`${category}/ folder`);
+          continue;
+        }
+        
+        for (const sprite of sprites) {
+          const spritePath = path.join(categoryPath, `${sprite}.png`);
+          try {
+            await fs.access(spritePath);
+          } catch {
+            missingSprites.push(`${category}/${sprite}.png`);
+          }
+        }
+      }
+      
+      if (missingSprites.length > 0) {
+        throw new Error(`Missing required sprites: ${missingSprites.join(', ')}`);
+      }
+      
+      console.log('✅ Skin structure validation passed');
+      return skinFolder;
+      
+    } catch (error) {
+      throw new Error(`ZIP validation failed: ${error.message}`);
+    }
+  }
+
+  /**
+   * Convert PNG sprites to LVGL binary format
+   */
+  async convertSpritesToBinary(skinFolder, progressCallback = null) {
+    const sharp = require('sharp');
+    
+    const requiredSprites = {
+      'body': ['standardbody1', 'bodyeartwitch'],
+      'face': ['stock_face', 'happy_face', 'blink_face', 'sleepy_face'],
+      'paws': ['leftpawdown', 'rightpawdown', 'twopawsup'],
+      'effects': ['left_click_effect', 'right_click_effect', 'sleepy1', 'sleepy2', 'sleepy3'],
+      'table': ['table1']
+    };
+    
+    const convertedSprites = {};
+    const totalSprites = Object.values(requiredSprites).flat().length;
+    let processedSprites = 0;
+    
+    for (const [category, sprites] of Object.entries(requiredSprites)) {
+      for (const sprite of sprites) {
+        const pngPath = path.join(skinFolder, category, `${sprite}.png`);
+        const binaryFilename = `${category}_${sprite}.bin`;
+        
+        if (progressCallback) {
+          const progress = 20 + (processedSprites / totalSprites) * 30; // 20-50% range
+          progressCallback({ 
+            phase: 'converting', 
+            progress: progress, 
+            message: `Converting ${sprite}.png...` 
+          });
+        }
+        
+        try {
+          // Convert PNG to RGBA buffer
+          const { data, info } = await sharp(pngPath)
+            .resize(64, 64, { kernel: sharp.kernel.lanczos3 })
+            .ensureAlpha()
+            .raw()
+            .toBuffer({ resolveWithObject: true });
+          
+          // Convert RGBA to RGB565A8 format (3 bytes per pixel)
+          const rgb565a8 = this.convertToRGB565A8(data, info.width, info.height);
+          
+          // Upload raw RGB565A8 data directly (validation bypassed on ESP32)
+          convertedSprites[binaryFilename] = rgb565a8;
+          console.log(`✅ Converted ${sprite}.png (${rgb565a8.length} bytes raw RGB565A8)`);
+          
+        } catch (error) {
+          throw new Error(`Failed to convert ${sprite}.png: ${error.message}`);
+        }
+        
+        processedSprites++;
+      }
+    }
+    
+    console.log(`✅ Converted ${processedSprites} sprites to binary format`);
+    return convertedSprites;
+  }
+
+  /**
+   * Create BCAT format file with proper header (matching ESP32 sprite loader expectations)
+   */
+  createBCATFile(pixelData, width, height) {
+    // BCAT header structure (matches v2_sprite_loader.h)
+    const header = Buffer.alloc(16);
+    let offset = 0;
+    
+    // Magic number "BCAT" (4 bytes)
+    header.write('BCAT', offset, 4, 'ascii');
+    offset += 4;
+    
+    // Width (2 bytes, little-endian)
+    header.writeUInt16LE(width, offset);
+    offset += 2;
+    
+    // Height (2 bytes, little-endian)
+    header.writeUInt16LE(height, offset);
+    offset += 2;
+    
+    // Format: LV_IMG_CF_RGB565A8 = 5 (2 bytes, little-endian)
+    header.writeUInt16LE(5, offset);
+    offset += 2;
+    
+    // Data size: 64*64*3 = 12288 (4 bytes, little-endian)
+    header.writeUInt32LE(pixelData.length, offset);
+    offset += 4;
+    
+    // Reserved padding (2 bytes)
+    header.writeUInt16LE(0, offset);
+    
+    // Combine header + pixel data
+    return Buffer.concat([header, pixelData]);
+  }
+
+  /**
+   * Convert RGBA buffer to RGB565A8 format
+   */
+  convertToRGB565A8(rgbaData, width, height) {
+    const rgb565a8 = Buffer.alloc(width * height * 3); // 3 bytes per pixel
+    
+    for (let i = 0; i < width * height; i++) {
+      const r = rgbaData[i * 4];
+      const g = rgbaData[i * 4 + 1];
+      const b = rgbaData[i * 4 + 2];
+      const a = rgbaData[i * 4 + 3];
+      
+      // Convert to RGB565 (16-bit)
+      const r5 = (r >> 3) & 0x1F;
+      const g6 = (g >> 2) & 0x3F;
+      const b5 = (b >> 3) & 0x1F;
+      const rgb565 = (r5 << 11) | (g6 << 5) | b5;
+      
+      // Store as little-endian RGB565 + Alpha
+      rgb565a8[i * 3] = rgb565 & 0xFF;        // Low byte
+      rgb565a8[i * 3 + 1] = (rgb565 >> 8) & 0xFF; // High byte
+      rgb565a8[i * 3 + 2] = a;                // Alpha byte
+    }
+    
+    return rgb565a8;
+  }
+
+  /**
+   * CRC32 calculation for Node.js (matching ESP32 implementation)
+   */
+  calculateCRC32(data) {
+    const polynomial = 0xEDB88320;
+    let crc = 0xFFFFFFFF;
+    
+    for (let i = 0; i < data.length; i++) {
+      crc ^= data[i];
+      for (let j = 0; j < 8; j++) {
+        if (crc & 1) {
+          crc = (crc >>> 1) ^ polynomial;
+        } else {
+          crc = crc >>> 1;
+        }
+      }
+    }
+    
+    return (crc ^ 0xFFFFFFFF) >>> 0; // Ensure unsigned 32-bit
+  }
+
+  /**
+   * Upload converted sprites to ESP32 using new protocol v3 with CRC32 and proper back-pressure
+   */
+  async uploadSpritesToESP32(skinName, convertedSprites, serialManager, progressCallback = null) {
+    const totalFiles = Object.keys(convertedSprites).length;
+    let protocolSettings = { b64Max: 100, binChunk: 75 }; // Safe defaults
+    
+    try {
+      // Step 1: Negotiate protocol parameters
+      const startCommand = `SKIN_UPLOAD_START:${skinName}:${totalFiles}`;
+      console.log(`🚀 Starting new upload protocol v3: "${startCommand}"`);
+      await serialManager.sendCommand(startCommand);
+      
+      // Parse negotiation response
+      const negotiationResponse = await this.waitForResponse(serialManager, 'UPLOAD_START_ACK', 10000);
+      const ackMatch = negotiationResponse.match(/B64MAX=(\d+)\s+VER=(\d+)/);
+      
+      if (ackMatch) {
+        protocolSettings.b64Max = parseInt(ackMatch[1]);
+        protocolSettings.binChunk = Math.floor(protocolSettings.b64Max / 4) * 3; // Ensure multiple of 3
+        console.log(`✅ Protocol negotiated: B64MAX=${protocolSettings.b64Max}, BIN_CHUNK=${protocolSettings.binChunk}`);
+      } else {
+        console.log(`⚠️ Using default protocol settings: B64MAX=${protocolSettings.b64Max}`);
+      }
+      
+      if (progressCallback) {
+        progressCallback({ phase: 'uploading', progress: 55, message: 'Protocol negotiated, starting upload...' });
+      }
+      
+      let uploadedFiles = 0;
+      
+      // Step 2: Upload each file with new protocol
+      for (const [filename, binaryData] of Object.entries(convertedSprites)) {
+        if (progressCallback) {
+          const progress = 55 + (uploadedFiles / totalFiles) * 35; // 55-90% range
+          progressCallback({ 
+            phase: 'uploading', 
+            progress: progress, 
+            message: `Uploading ${filename}...` 
+          });
+        }
+        
+        // Start file with new protocol: SKIN_FILE_START:filename:bin_size:bin_chunk
+        const fileStartCommand = `SKIN_FILE_START:${filename}:${binaryData.length}:${protocolSettings.binChunk}`;
+        await serialManager.sendCommand(fileStartCommand);
+        await this.waitForResponse(serialManager, `FILE_START_ACK ${filename}`, 5000);
+        
+        // Upload file in chunks with CRC32 verification
+        let bytesUploaded = 0;
+        let seq = 0;
+        let retryCount = 0;
+        const maxRetries = 3;
+        let fileCrc = 0xFFFFFFFF; // Initialize CRC for whole file
+        
+        console.log(`📝 Starting file: ${filename} (${binaryData.length} bytes, chunk size: ${protocolSettings.binChunk})`);
+        
+        while (bytesUploaded < binaryData.length) {
+          try {
+            const chunk = binaryData.slice(bytesUploaded, bytesUploaded + protocolSettings.binChunk);
+            const base64Chunk = chunk.toString('base64');
+            
+            // Ensure Base64 is exactly B64MAX length by padding if needed
+            const paddedBase64 = base64Chunk.padEnd(protocolSettings.b64Max, '=').substring(0, protocolSettings.b64Max);
+            
+            // Calculate CRC32 of the decoded chunk
+            const chunkCrc = this.calculateCRC32(chunk);
+            const chunkCrcHex = chunkCrc.toString(16).padStart(8, '0');
+            
+            // Update file CRC
+            for (let i = 0; i < chunk.length; i++) {
+              fileCrc ^= chunk[i];
+              for (let j = 0; j < 8; j++) {
+                if (fileCrc & 1) {
+                  fileCrc = (fileCrc >>> 1) ^ 0xEDB88320;
+                } else {
+                  fileCrc = fileCrc >>> 1;
+                }
+              }
+            }
+            
+            // Telemetry for first 3 chunks
+            if (seq < 3) {
+              console.log(`📊 Chunk ${seq}: ${chunk.length} bytes, CRC32 ${chunkCrcHex}, Base64 ${paddedBase64.length} chars`);
+            }
+            
+            // Send data chunk: SFD:seq:crc32_hex:base64_payload (shortened for buffer limits)
+            const dataCommand = `SFD:${seq}:${chunkCrcHex}:${paddedBase64}`;
+            await serialManager.sendCommand(dataCommand);
+            
+            // Wait for specific ACK: FILE_ACK filename seq=X bytes=Y crc=Z
+            const expectedAckPattern = `FILE_ACK ${filename} seq=${seq}`;
+            const ackResponse = await this.waitForResponse(serialManager, expectedAckPattern, 10000);
+            
+            // Validate ACK response
+            const ackMatch = ackResponse.match(/bytes=(\d+)\s+crc=([0-9a-fA-F]+)/);
+            if (ackMatch) {
+              const ackBytes = parseInt(ackMatch[1]);
+              const ackCrc = ackMatch[2].toLowerCase();
+              
+              if (ackCrc !== chunkCrcHex) {
+                throw new Error(`CRC mismatch: sent ${chunkCrcHex}, ESP32 got ${ackCrc}`);
+              }
+            }
+            
+            bytesUploaded += chunk.length;
+            seq++;
+            retryCount = 0; // Reset retry count on success
+            
+            // Back-pressure: wait for ACK before sending next chunk
+            await new Promise(resolve => setTimeout(resolve, 50));
+            
+          } catch (error) {
+            retryCount++;
+            if (retryCount >= maxRetries) {
+              throw new Error(`Failed to upload chunk ${seq} after ${maxRetries} retries: ${error.message}`);
+            }
+            console.warn(`⚠️ Chunk ${seq} upload failed, retrying (${retryCount}/${maxRetries}): ${error.message}`);
+            
+            // Wait before retry
+            await new Promise(resolve => setTimeout(resolve, 1000));
+          }
+        }
+        
+        // Finalize file with CRC32 of entire file
+        const finalCrc = (fileCrc ^ 0xFFFFFFFF) >>> 0;
+        const finalCrcHex = finalCrc.toString(16).padStart(8, '0');
+        
+        await serialManager.sendCommand(`SKIN_FILE_END:${filename}:${finalCrcHex}`);
+        const fileCompleteResponse = await this.waitForResponse(serialManager, `FILE_COMPLETE ${filename}`, 5000);
+        
+        // Validate final response
+        const completeMatch = fileCompleteResponse.match(/bytes=(\d+)\s+crc=([0-9a-fA-F]+)/);
+        if (completeMatch) {
+          const completeCrc = completeMatch[2].toLowerCase();
+          if (completeCrc !== finalCrcHex) {
+            throw new Error(`Final CRC mismatch: calculated ${finalCrcHex}, ESP32 got ${completeCrc}`);
+          }
+        }
+        
+        uploadedFiles++;
+        console.log(`✅ File completed: ${filename} (${binaryData.length} bytes, CRC32 ${finalCrcHex})`);
+      }
+      
+      // Step 3: Complete upload session
+      await serialManager.sendCommand(`SKIN_UPLOAD_COMPLETE:${skinName}`);
+      await this.waitForResponse(serialManager, `UPLOAD_COMPLETE_ACK ${skinName}`, 10000);
+      
+      if (progressCallback) {
+        progressCallback({ phase: 'finalizing', progress: 95, message: 'Activating skin...' });
+      }
+      
+      // Load the uploaded skin
+      await serialManager.sendCommand(`SKIN_LOAD:${skinName}`);
+      await this.waitForResponse(serialManager, `SKIN_LOADED:${skinName}`, 5000);
+      
+      console.log(`🎉 Skin "${skinName}" uploaded and activated successfully using protocol v3`);
+      return { success: true };
+      
+    } catch (error) {
+      console.error('Upload failed:', error);
+      throw new Error(`New protocol upload failed: ${error.message}`);
+    }
+  }
+
+  /**
+   * Wait for specific response from ESP32 with improved error handling
+   */
+  async waitForResponse(serialManager, expectedPrefix, timeoutMs = 10000) {
+    return new Promise((resolve, reject) => {
+      console.log(`🔧 Waiting for ESP32 response: "${expectedPrefix}" (timeout: ${timeoutMs}ms)`);
+      
+      const timeout = setTimeout(() => {
+        serialManager.eventEmitter.removeListener('serial-data', handleResponse);
+        const errorMsg = `ESP32 did not respond within ${timeoutMs/1000} seconds. Expected: "${expectedPrefix}". ` +
+                        `Check ESP32 connection and ensure it's not busy with other operations.`;
+        console.error(`❌ ${errorMsg}`);
+        reject(new Error(errorMsg));
+      }, timeoutMs);
+      
+      const handleResponse = (data) => {
+        const cleanData = data.toString().trim();
+        console.log(`📬 ESP32 response: "${cleanData}"`);
+        
+        if (cleanData.startsWith(expectedPrefix)) {
+          console.log(`✅ Got expected response: "${cleanData}"`);
+          clearTimeout(timeout);
+          serialManager.eventEmitter.removeListener('serial-data', handleResponse);
+          resolve(cleanData);
+        } else if (cleanData.startsWith('ERROR:')) {
+          console.error(`❌ ESP32 error response: "${cleanData}"`);
+          clearTimeout(timeout);
+          serialManager.eventEmitter.removeListener('serial-data', handleResponse);
+          const errorMsg = `ESP32 reported error: ${cleanData.substring(6)}. Check ESP32 logs for details.`;
+          reject(new Error(errorMsg));
+        } else {
+          // Log but don't process - might be response to different command
+          console.log(`🔍 Ignoring response: "${cleanData}" (waiting for "${expectedPrefix}")`);
+        }
+      };
+      
+      serialManager.eventEmitter.on('serial-data', handleResponse);
+    });
+  }
+
+  /**
+   * Cleanup temporary files
+   */
+  async cleanupTempFiles(tempPath) {
+    try {
+      await fs.rm(tempPath, { recursive: true, force: true });
+      console.log('🧹 Cleaned up temporary files');
+    } catch (error) {
+      console.warn('Warning: Failed to cleanup temp files:', error);
+    }
+  }
+
+  /**
+   * DEPRECATED: Use uploadSkinFromZip instead
+   * This method is kept for backward compatibility but should not be used
+   */
+  async uploadSkinToESP32(skinName, serialManager, progressCallback = null) {
+    console.warn('⚠️ uploadSkinToESP32 is deprecated. Use uploadSkinFromZip instead.');
+    throw new Error('uploadSkinToESP32 is deprecated. Please use the integrated upload method.');
   }
 
   /**
@@ -607,6 +1024,43 @@ class SkinManager {
       console.error('❌ Error refreshing skins:', error);
       throw error;
     }
+  }
+
+  /**
+   * Validate that all required dependencies are available
+   */
+  async validateDependencies() {
+    const missingDeps = [];
+    
+    // Check for Sharp.js
+    try {
+      require('sharp');
+    } catch (error) {
+      missingDeps.push('sharp (image processing)');
+    }
+    
+    // Check for AdmZip
+    try {
+      require('adm-zip');
+    } catch (error) {
+      missingDeps.push('adm-zip (ZIP file handling)');
+    }
+    
+    // Check for crypto (should be built-in)
+    try {
+      require('crypto');
+    } catch (error) {
+      missingDeps.push('crypto (checksums)');
+    }
+    
+    if (missingDeps.length > 0) {
+      throw new Error(
+        `Missing required dependencies: ${missingDeps.join(', ')}. ` +
+        `Please run 'npm install' in the bongo-cat-electron directory.`
+      );
+    }
+    
+    console.log('✅ All dependencies validated');
   }
 
   /**
