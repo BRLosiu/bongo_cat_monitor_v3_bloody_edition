@@ -53,9 +53,13 @@ const elements = {
     
     // Stats elements
     wpmValue: null,
-    cpuValue: null,
-    ramValue: null,
-    timeValue: null
+    timeValue: null,
+    enhancedStatsValue: null,
+    
+    // LHM Status
+    lhmStatus: null,
+    lhmStatusIcon: null,
+    lhmStatusText: null
 };
 
 // Initialize app when DOM is loaded
@@ -117,9 +121,13 @@ function initializeElements() {
     
     // Stats elements
     elements.wpmValue = document.getElementById('wpmValue');
-    elements.cpuValue = document.getElementById('cpuValue');
-    elements.ramValue = document.getElementById('ramValue');
     elements.timeValue = document.getElementById('timeValue');
+    elements.enhancedStatsValue = document.getElementById('enhancedStatsValue');
+    
+    // LHM Status elements
+    elements.lhmStatus = document.getElementById('lhmStatus');
+    elements.lhmStatusIcon = document.getElementById('lhmStatusIcon');
+    elements.lhmStatusText = document.getElementById('lhmStatusText');
     
     // New skin manager elements
     elements.activeSkinPreview = document.getElementById('activeSkinPreview');
@@ -158,8 +166,8 @@ function setupEventListeners() {
     // Settings modal
     elements.settingsBtn?.addEventListener('click', openSettings);
     elements.closeSettings?.addEventListener('click', closeSettings);
-    elements.applySettings?.addEventListener('click', applySettings);
-    elements.saveSettings?.addEventListener('click', saveSettings);
+    elements.applySettings?.addEventListener('click', () => applyEnhancedSettings());
+    elements.saveSettings?.addEventListener('click', () => saveEnhancedSettings());
     elements.resetSettings?.addEventListener('click', resetSettings);
     
     // Close modal when clicking outside
@@ -800,7 +808,7 @@ function resetSettings() {
  */
 function startStatsUpdates() {
     updateStats();
-    setInterval(updateStats, 2000); // Update every 2 seconds
+    setInterval(updateStats, 500); // Update every 500ms for more responsive UI
 }
 
 /**
@@ -822,26 +830,15 @@ function setupStatsEventListeners() {
     window.electronAPI?.onSystemStats?.((stats) => {
         window.statsDebug.systemStatsReceived++;
         window.statsDebug.lastSystemStatsTime = Date.now();
-        console.log(`📊 Real-time system stats received (#${window.statsDebug.systemStatsReceived}):`, stats);
+        // Real-time system stats received
         
         if (stats && typeof stats === 'object') {
             // Track last update time to prevent polling conflicts
             window.lastStatsUpdate = Date.now();
             
-            // Validate and update CPU
-            if (typeof stats.cpu === 'number' && !isNaN(stats.cpu) && elements.cpuValue) {
-                elements.cpuValue.textContent = `${Math.round(stats.cpu)}%`;
-                console.log(`✅ CPU updated to: ${Math.round(stats.cpu)}%`);
-            } else {
-                console.warn('⚠️ Invalid CPU value received:', stats.cpu);
-            }
-            // Validate and update RAM
-            if (typeof stats.memory === 'number' && !isNaN(stats.memory) && elements.ramValue) {
-                elements.ramValue.textContent = `${Math.round(stats.memory)}%`;
-                console.log(`✅ RAM updated to: ${Math.round(stats.memory)}%`);
-            } else {
-                console.warn('⚠️ Invalid memory value received:', stats.memory);
-            }
+            // Enhanced stats are now handled by the dynamic system on ESP32
+            // The ESP32 receives STATS_CONFIG and STATS_DATA commands
+            // Enhanced stats received - sent to ESP32 via dynamic system
         } else {
             console.warn('⚠️ Invalid system stats object received:', stats);
         }
@@ -891,12 +888,8 @@ async function updateStats() {
             try {
                 const stats = await window.electronAPI.getSystemStats();
                 if (stats && typeof stats === 'object') {
-                    if (typeof stats.cpu === 'number' && !isNaN(stats.cpu) && elements.cpuValue) {
-                        elements.cpuValue.textContent = `${Math.round(stats.cpu)}%`;
-                    }
-                    if (typeof stats.memory === 'number' && !isNaN(stats.memory) && elements.ramValue) {
-                        elements.ramValue.textContent = `${Math.round(stats.memory)}%`;
-                    }
+                    // Enhanced stats are handled by the dynamic system on ESP32
+                    console.log('📊 Fallback stats received - enhanced system active');
                 }
             } catch (sysError) {
                 console.warn('System stats fallback failed:', sysError);
@@ -1016,6 +1009,498 @@ async function restoreLastUsedSkin() {
 window.loadSkin = loadSkin;
 window.deleteSkin = deleteSkin;
 
+// ============================================================================
+// ENHANCED STATS CONFIGURATION SYSTEM
+// ============================================================================
+
+// Enhanced stats state
+let selectedStats = ['cpu', 'memory']; // Default configuration - CPU and Memory for basic monitoring
+let maxStatsAllowed = 6;
+
+/**
+ * Initialize enhanced stats configuration
+ */
+function initializeEnhancedStats() {
+    console.log('🎛️ Initializing enhanced stats configuration...');
+    
+    // Load saved configuration
+    loadStatsConfiguration();
+    
+    // Set up event listeners for stat checkboxes
+    setupStatsEventListeners();
+    
+    // Set up preset buttons
+    setupPresetButtons();
+    
+    // Initialize preview
+    updateStatsPreview();
+    
+    console.log('✅ Enhanced stats configuration initialized');
+}
+
+/**
+ * Set up event listeners for stats configuration
+ */
+function setupStatsEventListeners() {
+    // Stats checkboxes
+    const statCheckboxes = document.querySelectorAll('[data-stat]');
+    statCheckboxes.forEach(checkbox => {
+        checkbox.addEventListener('change', handleStatSelection);
+    });
+}
+
+/**
+ * Set up preset button event listeners
+ */
+function setupPresetButtons() {
+    const presetButtons = document.querySelectorAll('[data-preset]');
+    presetButtons.forEach(button => {
+        button.addEventListener('click', (e) => {
+            const preset = e.target.dataset.preset;
+            applyPreset(preset);
+        });
+    });
+}
+
+/**
+ * Handle individual stat selection
+ */
+function handleStatSelection(event) {
+    const statType = event.target.dataset.stat;
+    const isChecked = event.target.checked;
+    
+    if (isChecked) {
+        // Check if we can add more stats
+        if (selectedStats.length >= maxStatsAllowed) {
+            event.target.checked = false;
+            showStatus(`Maximum ${maxStatsAllowed} stats allowed`, 'warning');
+            return;
+        }
+        
+        // Add stat to selection
+        if (!selectedStats.includes(statType)) {
+            selectedStats.push(statType);
+        }
+    } else {
+        // Remove stat from selection
+        selectedStats = selectedStats.filter(stat => stat !== statType);
+    }
+    
+    // Update UI
+    updateStatsCounter();
+    updateSelectedStatsSummary();
+    updateStatsPreview();
+    updateCheckboxStates();
+    updateEnhancedStatsDisplay();
+    
+    console.log('📊 Stats selection updated:', selectedStats);
+}
+
+/**
+ * Apply preset configuration
+ */
+function applyPreset(preset) {
+    console.log('🎯 Applying preset:', preset);
+    
+    switch (preset) {
+        case 'basic':
+            selectedStats = ['cpu', 'memory'];
+            break;
+        case 'gaming':
+            selectedStats = ['cpu', 'gpu', 'cpu_temp', 'gpu_temp'];
+            break;
+        case 'monitoring':
+            selectedStats = ['cpu', 'memory', 'gpu', 'uptime'];
+            break;
+        case 'clear':
+            selectedStats = [];
+            break;
+        default:
+            console.warn('Unknown preset:', preset);
+            return;
+    }
+    
+    // Update UI
+    updateCheckboxesFromSelection();
+    updateStatsCounter();
+    updateSelectedStatsSummary();
+    updateStatsPreview();
+    updateCheckboxStates();
+    updateEnhancedStatsDisplay();
+    
+    showStatus(`Applied ${preset} preset configuration`, 'success');
+}
+
+/**
+ * Update checkboxes based on current selection
+ */
+function updateCheckboxesFromSelection() {
+    const statCheckboxes = document.querySelectorAll('[data-stat]');
+    statCheckboxes.forEach(checkbox => {
+        const statType = checkbox.dataset.stat;
+        checkbox.checked = selectedStats.includes(statType);
+    });
+}
+
+/**
+ * Update the enhanced stats display to show current configuration
+ */
+function updateEnhancedStatsDisplay() {
+    if (elements.enhancedStatsValue) {
+        if (selectedStats.length === 0) {
+            elements.enhancedStatsValue.textContent = 'None selected';
+        } else {
+            const statLabels = selectedStats.map(stat => {
+                switch(stat) {
+                    case 'cpu': return 'CPU';
+                    case 'cpu_temp': return 'CPU Temp';
+                    case 'memory': return 'Memory';
+                    case 'gpu': return 'GPU';
+                    case 'gpu_temp': return 'GPU Temp';
+
+                    case 'uptime': return 'Uptime';
+                    default: return stat.toUpperCase();
+                }
+            });
+            elements.enhancedStatsValue.textContent = `${statLabels.join(', ')} → ESP32`;
+        }
+    }
+}
+
+/**
+ * Update stats counter display
+ */
+function updateStatsCounter() {
+    const counterElement = document.getElementById('selectedStatsCount');
+    if (counterElement) {
+        counterElement.textContent = selectedStats.length;
+        
+        // Update counter styling based on selection
+        const counterContainer = counterElement.parentElement;
+        
+        // Remove all existing classes
+        counterContainer.classList.remove('full', 'has-selection');
+        
+        // Add appropriate class based on count
+        if (selectedStats.length >= maxStatsAllowed) {
+            counterContainer.classList.add('full');
+        } else if (selectedStats.length > 0) {
+            counterContainer.classList.add('has-selection');
+        }
+    }
+}
+
+/**
+ * Update the selected stats summary display
+ */
+function updateSelectedStatsSummary() {
+    const summaryElement = document.getElementById('selectedStatsSummary');
+    const tagsContainer = document.getElementById('selectedStatsTags');
+    
+    if (!summaryElement || !tagsContainer) return;
+    
+    // Show/hide summary based on selection
+    if (selectedStats.length === 0) {
+        summaryElement.style.display = 'none';
+        return;
+    }
+    
+    summaryElement.style.display = 'block';
+    
+    // Clear existing tags
+    tagsContainer.innerHTML = '';
+    
+    // Create tags for selected stats
+    selectedStats.forEach(statType => {
+        const statInfo = getStatDisplayInfo(statType);
+        const tag = document.createElement('div');
+        tag.className = 'summary-tag';
+        
+        // Get icon from the checkbox label
+        const checkbox = document.querySelector(`[data-stat="${statType}"]`);
+        const icon = checkbox?.parentElement.querySelector('.stat-icon')?.textContent || '📊';
+        
+        tag.innerHTML = `${icon} ${statInfo.label}`;
+        tagsContainer.appendChild(tag);
+    });
+}
+
+/**
+ * Update checkbox disabled states based on selection limit
+ */
+function updateCheckboxStates() {
+    const statCheckboxes = document.querySelectorAll('[data-stat]');
+    const isLimitReached = selectedStats.length >= maxStatsAllowed;
+    
+    statCheckboxes.forEach(checkbox => {
+        const statType = checkbox.dataset.stat;
+        const isSelected = selectedStats.includes(statType);
+        
+        // Disable unchecked checkboxes if limit is reached
+        checkbox.disabled = isLimitReached && !isSelected;
+    });
+}
+
+/**
+ * Update ESP32 preview display
+ */
+function updateStatsPreview() {
+    const previewContainer = document.getElementById('esp32Preview');
+    const previewLayout = document.getElementById('previewLayout');
+    
+    if (!previewContainer || !previewLayout) return;
+    
+    const count = selectedStats.length;
+    
+    // Clear previous content
+    previewContainer.innerHTML = '';
+    
+    if (count === 0) {
+        previewContainer.innerHTML = '<div class="preview-content"><div class="preview-note">Select stats to see preview</div></div>';
+        previewLayout.textContent = 'No layout selected';
+        return;
+    }
+    
+    // Create preview content
+    const content = document.createElement('div');
+    content.className = 'preview-content';
+    
+    // Check if WPM/Time are enabled in settings
+    const showWpm = document.getElementById('showWpm')?.checked !== false; // Default true
+    const showTime = document.getElementById('showTime')?.checked !== false; // Default true
+    
+    // Adjust Y position based on WPM/Time visibility
+    const yPos = (showWpm || showTime) ? 25 : 5; // STATS_BELOW_Y : STATS_TOP_Y
+    content.style.top = `${yPos}px`;
+    
+    // Add WPM and Time overlays if enabled
+    let overlayHTML = '';
+    if (showWpm) {
+        overlayHTML += '<div class="preview-wpm">WPM: 45</div>';
+    }
+    if (showTime) {
+        overlayHTML += '<div class="preview-time">14:30</div>';
+    }
+    content.innerHTML = overlayHTML;
+    
+    // Determine layout class
+    let layoutClass = '';
+    let layoutName = '';
+    
+    switch (count) {
+        case 1:
+            layoutClass = 'preview-layout-single';
+            layoutName = 'Single (Left Aligned)';
+            break;
+        case 2:
+            layoutClass = 'preview-layout-dual';
+            layoutName = 'Dual (Horizontal Row)';
+            break;
+        case 3:
+            layoutClass = 'preview-layout-triple';
+            layoutName = 'Triple (Horizontal Row)';
+            break;
+        case 4:
+            layoutClass = 'preview-layout-quad';
+            layoutName = 'Quad (2 Rows × 2 Cols)';
+            break;
+        case 5:
+            layoutClass = 'preview-layout-penta';
+            layoutName = 'Penta (3+2 Layout)';
+            break;
+        case 6:
+            layoutClass = 'preview-layout-hexa';
+            layoutName = 'Hexa (3×2 Grid)';
+            break;
+    }
+    
+    // Add layout class
+    content.classList.add(layoutClass);
+    
+    // Create stat preview elements
+    selectedStats.forEach(statType => {
+        const statElement = document.createElement('div');
+        statElement.className = `preview-stat ${statType}`;
+        
+        // Get stat display info
+        const statInfo = getStatDisplayInfo(statType);
+        statElement.textContent = `${statInfo.label}: ${statInfo.sampleValue}${statInfo.unit}`;
+        
+        content.appendChild(statElement);
+    });
+    
+    previewContainer.appendChild(content);
+    previewLayout.textContent = layoutName;
+}
+
+/**
+ * Get display information for a stat type
+ */
+function getStatDisplayInfo(statType) {
+    const statMap = {
+        cpu: { label: 'CPU', unit: '%', sampleValue: '45' },
+        cpu_temp: { label: 'CT', unit: 'C', sampleValue: '62' },
+        memory: { label: 'RAM', unit: '%', sampleValue: '67' },
+        gpu: { label: 'GPU', unit: '%', sampleValue: '78' },
+        gpu_temp: { label: 'GT', unit: 'C', sampleValue: '72' },
+
+        uptime: { label: 'UP', unit: 'h', sampleValue: '147' }
+    };
+    
+    return statMap[statType] || { label: 'UNK', unit: '', sampleValue: '0' };
+}
+
+/**
+ * Update LHM (LibreHardwareMonitor) status indicator
+ */
+function updateLhmStatus() {
+    if (!elements.lhmStatus || !elements.lhmStatusIcon || !elements.lhmStatusText) return;
+    
+    // Request LHM status from main process
+    if (window.electronAPI?.getLhmStatus) {
+        window.electronAPI.getLhmStatus().then(status => {
+            const { isAvailable, isRunning, consecutiveFailures } = status || {};
+            
+            // Remove all status classes
+            elements.lhmStatus.classList.remove('available', 'unavailable', 'checking');
+            
+            if (isAvailable && consecutiveFailures < 3) {
+                elements.lhmStatus.classList.add('available');
+                elements.lhmStatusIcon.textContent = '✅';
+                elements.lhmStatusText.textContent = 'LHM: Active';
+            } else if (isRunning && consecutiveFailures >= 3) {
+                elements.lhmStatus.classList.add('checking');
+                elements.lhmStatusIcon.textContent = '⚠️';
+                elements.lhmStatusText.textContent = 'LHM: Limited';
+            } else {
+                elements.lhmStatus.classList.add('unavailable');
+                elements.lhmStatusIcon.textContent = '❌';
+                elements.lhmStatusText.textContent = 'LHM: Unavailable';
+            }
+        }).catch(error => {
+            // Fallback for older versions without LHM status
+            elements.lhmStatus.classList.remove('available', 'unavailable', 'checking');
+            elements.lhmStatus.classList.add('checking');
+            elements.lhmStatusIcon.textContent = '🔧';
+            elements.lhmStatusText.textContent = 'LHM: Unknown';
+        });
+    } else {
+        // No API available
+        elements.lhmStatus.classList.remove('available', 'unavailable', 'checking');
+        elements.lhmStatus.classList.add('unavailable');
+        elements.lhmStatusIcon.textContent = '❌';
+        elements.lhmStatusText.textContent = 'LHM: Not supported';
+    }
+}
+
+// Update LHM status every 5 seconds
+setInterval(updateLhmStatus, 5000);
+
+// Update LHM status on initial load
+document.addEventListener('DOMContentLoaded', () => {
+    setTimeout(updateLhmStatus, 1000); // Wait a bit for main process to initialize
+});
+
+/**
+ * Save stats configuration to localStorage
+ */
+function saveStatsConfiguration() {
+    try {
+        localStorage.setItem('enhancedStatsConfig', JSON.stringify(selectedStats));
+        console.log('💾 Saved enhanced stats configuration:', selectedStats);
+    } catch (error) {
+        console.error('Failed to save stats configuration:', error);
+    }
+}
+
+/**
+ * Load stats configuration from localStorage
+ */
+function loadStatsConfiguration() {
+    try {
+        const saved = localStorage.getItem('enhancedStatsConfig');
+        if (saved) {
+            selectedStats = JSON.parse(saved);
+            console.log('📂 Loaded enhanced stats configuration:', selectedStats);
+            
+            // Update UI
+            updateCheckboxesFromSelection();
+            updateStatsCounter();
+            updateSelectedStatsSummary();
+            updateCheckboxStates();
+            updateEnhancedStatsDisplay();
+        }
+    } catch (error) {
+        console.error('Failed to load stats configuration:', error);
+        selectedStats = ['cpu', 'memory']; // Fallback to default
+    }
+}
+
+/**
+ * Enhanced apply settings function
+ */
+async function applyEnhancedSettings() {
+    try {
+        const settings = {
+            // Basic display settings
+            showWpm: document.getElementById('showWpm')?.checked,
+            showTime: document.getElementById('showTime')?.checked,
+            timeFormat: document.getElementById('timeFormat')?.value,
+            sleepTimeout: document.getElementById('sleepTimeout')?.value,
+            
+            // Enhanced stats configuration
+            selectedStats: selectedStats
+        };
+        
+        console.log('🎛️ Applying enhanced settings:', settings);
+        
+        const result = await window.electronAPI.applyEnhancedSettings(settings);
+        if (result.success) {
+            showStatus('Enhanced settings applied successfully', 'success');
+            saveStatsConfiguration();
+            // Force immediate stats update
+            updateEnhancedStatsDisplay();
+        } else {
+            showStatus('Failed to apply settings: ' + result.error, 'error');
+        }
+    } catch (error) {
+        console.error('Failed to apply enhanced settings:', error);
+        showStatus('Failed to apply settings: ' + error.message, 'error');
+    }
+}
+
+/**
+ * Enhanced save settings function
+ */
+async function saveEnhancedSettings() {
+    try {
+        await applyEnhancedSettings();
+        closeSettings();
+        showStatus('Settings saved successfully', 'success');
+    } catch (error) {
+        console.error('Failed to save enhanced settings:', error);
+        showStatus('Failed to save settings: ' + error.message, 'error');
+    }
+}
+
+// Initialize enhanced stats when DOM is ready
+document.addEventListener('DOMContentLoaded', () => {
+    // Wait a bit for other initializations to complete
+    setTimeout(() => {
+        initializeEnhancedStats();
+        updateEnhancedStatsDisplay(); // Show initial configuration
+    }, 100);
+});
+
+// Update the existing settings functions to use enhanced versions
+// Override the original functions
+const originalApplySettings = window.applySettings || applySettings;
+const originalSaveSettings = window.saveSettings || saveSettings;
+
+// Replace with enhanced versions
+window.applySettings = applyEnhancedSettings;
+window.saveSettings = saveEnhancedSettings;
+
 // Debug function for troubleshooting stats issues
 window.debugStats = function() {
     console.log('🔍 STATS DEBUG REPORT');
@@ -1024,10 +1509,9 @@ window.debugStats = function() {
     console.log('Last stats update:', window.lastStatsUpdate ? new Date(window.lastStatsUpdate).toLocaleTimeString() : 'Never');
     console.log('Last valid WPM:', window.lastValidWPM || 'None');
     console.log('Current displayed values:');
-    console.log('  CPU:', elements.cpuValue?.textContent || 'N/A');
-    console.log('  RAM:', elements.ramValue?.textContent || 'N/A');
     console.log('  WPM:', elements.wpmValue?.textContent || 'N/A');
     console.log('  Time:', elements.timeValue?.textContent || 'N/A');
+    console.log('  Enhanced Stats:', elements.enhancedStatsValue?.textContent || 'N/A');
     
     // Test manual stats fetch
     console.log('🧪 Testing manual stats fetch...');

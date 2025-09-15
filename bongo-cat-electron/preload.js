@@ -33,6 +33,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   saveSettings: (settings) => ipcRenderer.invoke('save-settings', settings),
   resetSettings: () => ipcRenderer.invoke('reset-settings'),
   
+  // Enhanced settings for dynamic stats
+  applyEnhancedSettings: (settings) => ipcRenderer.invoke('apply-enhanced-settings', settings),
+  
+  // LHM (LibreHardwareMonitor) status
+  getLhmStatus: () => ipcRenderer.invoke('get-lhm-status'),
+  
   // Skin upload and management
   uploadSkin: (options) => ipcRenderer.invoke('upload-skin', options),           // Legacy ZIP upload
   uploadTransferFile: (options) => ipcRenderer.invoke('upload-transfer-file', options), // New JSON upload

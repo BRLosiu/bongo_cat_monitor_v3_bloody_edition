@@ -48,16 +48,12 @@
                         <span class="stat-value" id="wpmValue">0 WPM</span>
                     </div>
                     <div class="stat-item">
-                        <label>CPU Usage</label>
-                        <span class="stat-value" id="cpuValue">0%</span>
-                    </div>
-                    <div class="stat-item">
-                        <label>RAM Usage</label>
-                        <span class="stat-value" id="ramValue">0%</span>
-                    </div>
-                    <div class="stat-item">
                         <label>Current Time</label>
                         <span class="stat-value" id="timeValue">--:--</span>
+                    </div>
+                    <div class="stat-item">
+                        <label>Enhanced Stats</label>
+                        <span class="stat-value" id="enhancedStatsValue">Configure below →</span>
                     </div>
                 </div>
             </section>
@@ -162,16 +158,114 @@
                     <button class="modal-close" id="closeSettings">&times;</button>
                 </div>
                 <div class="modal-body">
+                    <h3>Enhanced System Stats Configuration</h3>
+                    <div class="settings-section">
+                        <div class="stats-selection-container">
+                            <div class="stats-selector">
+                                <div class="selector-header">
+                                    <h4>Select Stats to Display (Maximum 6)</h4>
+                                    <div class="stats-counter">
+                                        <span id="selectedStatsCount">0</span>/6 selected
+                                    </div>
+                                </div>
+                                
+                                <div class="selected-stats-summary" id="selectedStatsSummary" style="display: none;">
+                                    <div class="summary-header">Currently Selected:</div>
+                                    <div class="summary-tags" id="selectedStatsTags"></div>
+                                </div>
+                                
+                                <div class="stats-grid">
+                                    <div class="stat-option">
+                                        <label class="stat-label">
+                                            <input type="checkbox" id="stat-cpu" data-stat="cpu">
+                                            <span class="stat-icon cpu-icon">🖥️</span>
+                                            <span class="stat-name">CPU Usage</span>
+                                            <span class="stat-unit">%</span>
+                                        </label>
+                                    </div>
+                                    
+                                    <div class="stat-option">
+                                        <label class="stat-label">
+                                            <input type="checkbox" id="stat-cpu-temp" data-stat="cpu_temp">
+                                            <span class="stat-icon temp-icon">🌡️</span>
+                                            <span class="stat-name">CPU Temperature</span>
+                                            <span class="stat-unit">C</span>
+                                        </label>
+                                    </div>
+                                    
+                                    <div class="stat-option">
+                                        <label class="stat-label">
+                                            <input type="checkbox" id="stat-memory" data-stat="memory">
+                                            <span class="stat-icon memory-icon">💾</span>
+                                            <span class="stat-name">Memory Usage</span>
+                                            <span class="stat-unit">%</span>
+                                        </label>
+                                    </div>
+                                    
+                                    <div class="stat-option">
+                                        <label class="stat-label">
+                                            <input type="checkbox" id="stat-gpu" data-stat="gpu">
+                                            <span class="stat-icon gpu-icon">🎮</span>
+                                            <span class="stat-name">GPU Usage</span>
+                                            <span class="stat-unit">%</span>
+                                        </label>
+                                    </div>
+                                    
+                                    <div class="stat-option">
+                                        <label class="stat-label">
+                                            <input type="checkbox" id="stat-gpu-temp" data-stat="gpu_temp">
+                                            <span class="stat-icon temp-icon">🌡️</span>
+                                            <span class="stat-name">GPU Temperature</span>
+                                            <span class="stat-unit">C</span>
+                                        </label>
+                                    </div>
+                                    
+
+                                    
+                                    <div class="stat-option">
+                                        <label class="stat-label">
+                                            <input type="checkbox" id="stat-uptime" data-stat="uptime">
+                                            <span class="stat-icon uptime-icon">⏱️</span>
+                                            <span class="stat-name">System Uptime</span>
+                                            <span class="stat-unit">hours</span>
+                                        </label>
+                                    </div>
+                                </div>
+                                
+                                <div class="preset-configs">
+                                    <h5>Quick Presets</h5>
+                                    <div class="preset-buttons">
+                                        <button class="btn btn-outline btn-small" data-preset="basic">Basic (CPU, RAM)</button>
+                                        <button class="btn btn-outline btn-small" data-preset="gaming">Gaming (CPU, GPU, Temps)</button>
+                                        <button class="btn btn-outline btn-small" data-preset="monitoring">Full Monitoring (6 stats)</button>
+                                        <button class="btn btn-outline btn-small" data-preset="clear">Clear All</button>
+                                    </div>
+                                </div>
+                            </div>
+                            
+                            <div class="stats-preview">
+                                <h4>ESP32 Display Preview</h4>
+                                <div class="esp32-preview-container">
+                                    <div class="esp32-screen" id="esp32Preview">
+                                        <div class="preview-content">
+                                            <div class="preview-note">Select stats to see preview</div>
+                                        </div>
+                                    </div>
+                                    <div class="preview-info">
+                                        <div class="preview-dimensions">320x240 pixels</div>
+                                        <div class="preview-layout" id="previewLayout">No layout selected</div>
+                                        <div class="lhm-status" id="lhmStatus">
+                                            <span class="status-icon" id="lhmStatusIcon">🔧</span>
+                                            <span class="status-text" id="lhmStatusText">LHM: Checking...</span>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    
                     <h3>Display Settings</h3>
                     <div class="settings-section">
-                        <div class="setting-group">
-                            <label for="showCpu">Show CPU Usage</label>
-                            <input type="checkbox" id="showCpu" checked>
-                        </div>
-                        <div class="setting-group">
-                            <label for="showRam">Show RAM Usage</label>
-                            <input type="checkbox" id="showRam" checked>
-                        </div>
                         <div class="setting-group">
                             <label for="showWpm">Show WPM (Typing Speed)</label>
                             <input type="checkbox" id="showWpm" checked>

@@ -16,11 +16,18 @@ class ESP32SerialManager {
         this.maxReconnectAttempts = 3;
         this.reconnectTimer = null;
         
-        // Command queue for reliable transmission
-        this.commandQueue = [];
-        this.isProcessingQueue = false;
-        this.lastCommandTime = 0;
-        this.minCommandInterval = 50; // 50ms between commands to prevent ESP32 overload
+        // DUAL-QUEUE SYSTEM: Fix command flooding and animation freezes
+        this.highPriorityQueue = [];    // Animations, WPM - 20ms intervals
+        this.lowPriorityQueue = [];     // Stats, settings - 150ms intervals
+        this.isProcessingQueues = false;
+        this.lastHighPriorityTime = 0;
+        this.lastLowPriorityTime = 0;
+        this.highPriorityInterval = 50;   // CRITICAL FIX: Increased from 20ms to 50ms for ESP32 stability
+        this.lowPriorityInterval = 500;   // CRITICAL FIX: Increased from 150ms to 500ms to prevent flooding
+        
+        // Command rate monitoring for performance analysis
+        this.commandCount = 0;
+        this.lastRateCheck = Date.now();
         
         // Animation state tracking
         this.streakModeActive = false;
@@ -216,68 +223,137 @@ class ESP32SerialManager {
     }
 
     /**
-     * Send command to ESP32
+     * Send command to ESP32 with automatic priority detection
      */
-    async sendCommand(command) {
+    async sendCommand(command, priority = null) {
         return new Promise((resolve, reject) => {
             if (!this.isConnected || !this.port) {
                 reject(new Error('Not connected to ESP32'));
                 return;
             }
 
-            // Add to command queue
-            this.commandQueue.push({ command, resolve, reject });
-            this.processCommandQueue();
+            // Auto-detect priority if not specified
+            const commandPriority = priority || this.getCommandPriority(command);
+            const queueItem = { command, resolve, reject, priority: commandPriority };
+
+            // Add to appropriate queue with coalescing for stats
+            if (commandPriority === 'high') {
+                this.highPriorityQueue.push(queueItem);
+            } else {
+                // LOW PRIORITY: Coalesce stats commands (keep only most recent)
+                if (command.startsWith('STATS_DATA:') || command.startsWith('STATS_CONFIG:')) {
+                    // Remove any existing stats commands of the same type
+                    const commandType = command.split(':')[0];
+                    this.lowPriorityQueue = this.lowPriorityQueue.filter(item => 
+                        !item.command.startsWith(commandType + ':')
+                    );
+                    console.log('📊 COALESCING: Replaced stale', commandType, 'command');
+                }
+                this.lowPriorityQueue.push(queueItem);
+            }
+
+            this.processCommandQueues();
         });
     }
 
     /**
-     * Process command queue with rate limiting
+     * Determine command priority based on command type
      */
-    async processCommandQueue() {
-        if (this.isProcessingQueue || this.commandQueue.length === 0) {
+    getCommandPriority(command) {
+        // HIGH PRIORITY: Animations and WPM (critical for smooth display)
+        if (command.startsWith('WPM:') || 
+            command.startsWith('SPEED:') || 
+            command.startsWith('STREAK_') || 
+            command.startsWith('ANIM:') ||
+            command.startsWith('STOP')) {
+            return 'high';
+        }
+        
+        // LOW PRIORITY: Stats and settings (can be delayed)
+        return 'low';
+    }
+
+    /**
+     * Process both command queues with priority-based timing
+     */
+    async processCommandQueues() {
+        if (this.isProcessingQueues) {
             return;
         }
 
-        this.isProcessingQueue = true;
+        this.isProcessingQueues = true;
 
-        while (this.commandQueue.length > 0) {
-            const { command, resolve, reject } = this.commandQueue.shift();
+        try {
+            const now = Date.now();
 
-            try {
-                // Rate limiting
-                const now = Date.now();
-                const timeSinceLastCommand = now - this.lastCommandTime;
-                if (timeSinceLastCommand < this.minCommandInterval) {
-                    await this.sleep(this.minCommandInterval - timeSinceLastCommand);
+            // Process HIGH PRIORITY queue first (animations, WPM)
+            if (this.highPriorityQueue.length > 0) {
+                const timeSinceLastHigh = now - this.lastHighPriorityTime;
+                if (timeSinceLastHigh >= this.highPriorityInterval) {
+                    const { command, resolve, reject } = this.highPriorityQueue.shift();
+                    await this.sendCommandNow(command, 'HIGH');
+                    this.lastHighPriorityTime = Date.now();
+                    resolve();
                 }
+            }
 
-                // Send command
-                const fullCommand = `${command}\n`;
-                await new Promise((writeResolve, writeReject) => {
-                    this.port.write(fullCommand, (error) => {
-                        if (error) {
-                            writeReject(error);
-                        } else {
-                            writeResolve();
-                        }
-                    });
-                });
+            // Process LOW PRIORITY queue (stats, settings) - less frequently
+            if (this.lowPriorityQueue.length > 0) {
+                const timeSinceLastLow = now - this.lastLowPriorityTime;
+                if (timeSinceLastLow >= this.lowPriorityInterval) {
+                    const { command, resolve, reject } = this.lowPriorityQueue.shift();
+                    await this.sendCommandNow(command, 'LOW');
+                    this.lastLowPriorityTime = Date.now();
+                    resolve();
+                }
+            }
 
-                this.lastCommandTime = Date.now();
-                // Reduced logging - only log important commands
-        if (command.includes('PING') || command.includes('TIME:') || command.startsWith('DISPLAY:')) {
-            console.log(`Sent to ESP32: ${command}`);
-        }
-                resolve();
+        } catch (error) {
+            console.error('Queue processing error:', error);
+        } finally {
+            this.isProcessingQueues = false;
 
-            } catch (error) {
-                console.error(`Failed to send command ${command}:`, error);
-                reject(error);
+            // Continue processing if there are more commands
+            if (this.highPriorityQueue.length > 0 || this.lowPriorityQueue.length > 0) {
+                setTimeout(() => this.processCommandQueues(), 10);
             }
         }
+    }
 
-        this.isProcessingQueue = false;
+    /**
+     * Send command immediately (used by queue processor)
+     */
+    async sendCommandNow(command, priority) {
+        try {
+            const fullCommand = `${command}\n`;
+            await new Promise((resolve, reject) => {
+                this.port.write(fullCommand, (error) => {
+                    if (error) {
+                        reject(error);
+                    } else {
+                        resolve();
+                    }
+                });
+            });
+
+            // Enhanced logging with priority and rate monitoring
+            this.commandCount++;
+            const now = Date.now();
+            if (now - this.lastRateCheck > 5000) { // Every 5 seconds
+                const commandsPerSecond = this.commandCount / 5;
+
+                this.commandCount = 0;
+                this.lastRateCheck = now;
+            }
+            
+            if (priority === 'HIGH' || command.includes('PING') || command.includes('TIME:')) {
+                console.log(`📡 [${priority}] ${command}`);
+            }
+
+        } catch (error) {
+            console.error(`Failed to send ${priority} command ${command}:`, error);
+            throw error;
+        }
     }
 
     /**
@@ -536,8 +612,9 @@ class ESP32SerialManager {
      */
     async cleanup() {
         this.isConnected = false;
-        this.commandQueue = [];
-        this.isProcessingQueue = false;
+        this.highPriorityQueue = [];
+        this.lowPriorityQueue = [];
+        this.isProcessingQueues = false;
         
         if (this.parser) {
             this.parser.removeAllListeners();
@@ -573,7 +650,9 @@ class ESP32SerialManager {
         return {
             isConnected: this.isConnected,
             port: this.currentPortPath,
-            queueLength: this.commandQueue.length
+            queueLength: (this.highPriorityQueue?.length || 0) + (this.lowPriorityQueue?.length || 0),
+            highPriorityQueue: this.highPriorityQueue?.length || 0,
+            lowPriorityQueue: this.lowPriorityQueue?.length || 0
         };
     }
 }

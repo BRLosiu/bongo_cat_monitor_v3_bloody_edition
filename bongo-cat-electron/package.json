@@ -63,7 +63,14 @@
       "entitlementsInherit": "build/entitlements.mac.plist"
     },
     "win": {
-      "target": "nsis"
+      "target": "nsis",
+      "extraResources": [
+        {
+          "from": "build/LibreHardwareMonitor",
+          "to": "LibreHardwareMonitor",
+          "filter": ["**/*"]
+        }
+      ]
     },
     "linux": {
       "target": "AppImage"

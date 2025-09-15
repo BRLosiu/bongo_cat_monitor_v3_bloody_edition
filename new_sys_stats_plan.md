@@ -134,29 +134,31 @@ WPM:23                                         # Keep separate for animations
 ### Phase 2: Enhanced System Monitoring (Week 2)
 **Objective**: Implement comprehensive system monitoring
 
-#### Tool Selection & Integration:
-1. **Primary Monitoring** - Enhance `system-monitor.js`
+#### Cross-Platform Strategy (Updated):
+1. **Primary Monitoring** - `systeminformation` (confirmed best cross-platform option)
    ```javascript
-   // Extended capabilities using systeminformation
-   const stats = await Promise.all([
-     si.currentLoad(),        // CPU usage
-     si.cpuTemperature(),     // CPU temperature  
-     si.mem(),                // Memory stats
-     si.graphics(),           // GPU info
-     si.fsSize(),             // Disk usage
-     si.networkStats(),       // Network activity
-     si.sensors()             // Temperature sensors
+   // Reliable cross-platform capabilities
+   const coreStats = await Promise.all([
+     si.currentLoad(),        // ✅ CPU usage (works everywhere)
+     si.mem(),                // ✅ Memory stats (works everywhere)
+     si.graphics(),           // ✅ GPU basic info (works everywhere)
+     si.fsSize(),             // ✅ Storage usage (works everywhere)
+     si.disksIO(),            // ✅ Disk I/O (works everywhere)
+     si.networkStats(),       // ✅ Network data (works everywhere)
    ]);
    ```
 
-2. **Platform-Specific GPU Enhancement**
-   - **Windows**: PowerShell scripts for GPU utilization
-   - **Linux**: `nvidia-smi` integration for NVIDIA cards
-   - **macOS**: Metal performance shaders API
+2. **Optional Platform-Specific Enhancements**
+   - **macOS**: `si.cpuTemperature()` (better support)
+   - **Windows**: Custom WMI queries (fallback only)
+   - **Linux**: `si.cpuTemperature()` + `si.sensors()` (best support)
+   - **All Platforms**: Graceful degradation when metrics unavailable
 
-3. **Additional Libraries**
-   ```bash
-   npm install --save gpu-info cpu-temperature network-speed
+3. **Performance-First Approach**
+   ```javascript
+   // Core stats: <50ms target
+   // Optional stats: Async/cached to avoid blocking
+   // No additional dependencies needed
    ```
 
 #### Stats Collection Framework:
@@ -175,12 +177,12 @@ class EnhancedSystemMonitor {
 }
 ```
 
-**Deliverables**:
-- [ ] Enhanced system monitoring with 6+ stat types
-- [ ] Cross-platform GPU monitoring
-- [ ] Temperature sensor integration
-- [ ] Network speed monitoring
-- [ ] Performance-optimized collection (< 100ms)
+**Updated Deliverables**:
+- [ ] Enhanced system monitoring with 6+ reliable stat types
+- [ ] Cross-platform core metrics (CPU, Memory, Storage, Network, GPU basic)
+- [ ] Optional temperature monitoring with graceful fallbacks
+- [ ] Performance-optimized collection (< 50ms for core stats)
+- [ ] macOS/Windows/Linux compatibility tested
 
 ### Phase 3: Dynamic ESP32 Display System (Week 3)
 **Objective**: Implement flexible, auto-aligning display system

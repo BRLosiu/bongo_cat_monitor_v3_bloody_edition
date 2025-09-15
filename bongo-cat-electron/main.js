@@ -1,6 +1,12 @@
 const { app, BrowserWindow, ipcMain, Menu, Tray, nativeImage } = require('electron');
 const path = require('path');
 const { EventEmitter } = require('events');
+const { spawn, execFile } = require('child_process');
+const fs = require('fs');
+
+// EVENT CONSTANTS - Fix potential event name mismatches
+const EVT_ENHANCED_STATS = 'enhanced-stats';
+const EVT_SYSTEM_STATS = 'system-stats';
 
 // Import our custom modules
 const SettingsManager = require('./src/settings');
@@ -23,6 +29,31 @@ let esp32SerialManager;
 let systemMonitor;
 let keyboardMonitor;
 let skinManager;
+
+// Global stats configuration (LHM integration - removing storage/network)
+let currentStatsConfig = ['cpu', 'cpu_temp', 'memory', 'gpu', 'gpu_temp']; // LHM-optimized configuration
+
+// LHM (LibreHardwareMonitor) Configuration
+const LHM_CONFIG = {
+  enabled: true,                        // Feature flag to enable/disable LHM
+  bundledExePath: null,                 // Will be set to bundled LHM exe path
+  autoStart: true,                      // Auto-start LHM if not running
+  terminateOnQuit: false,               // Leave LHM running on app quit (default)
+  wmiNamespace: 'root/LibreHardwareMonitor',
+  healthCheckTimeoutMs: 3000,           // Timeout for WMI health check
+  startupTimeoutMs: 5000,               // Timeout for LHM startup
+  debugMode: false                      // Reduced debug output for better performance
+};
+
+// LHM Process State
+let lhmProcessManager = {
+  isRunning: false,
+  isAvailable: false,
+  childProcess: null,
+  lastHealthCheck: 0,
+  consecutiveFailures: 0,
+  maxFailures: 5
+};
 
 // Monitoring state
 let monitoringActive = false;
@@ -163,31 +194,93 @@ function setupEventForwarding() {
     }
   });
   
-  // Combined stats handler for ESP32 protocol
+  // Enhanced stats handler for new dynamic system
   let lastSystemStats = { cpu: 0, memory: 0 };
+  let lastEnhancedStats = null;
   let lastTypingStats = { wpm: 0, isActive: false };
+  // lastTypingStats initialized for animation system
   
   eventEmitter.on('system-stats', (stats) => {
-    console.log('📊 System stats event received in main:', stats);
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('system-stats', stats);
-      console.log('📊 System stats sent to renderer');
     }
     
     // Cache system stats for combined sending
     lastSystemStats = stats;
   });
   
-  eventEmitter.on('typing-stats', (stats) => {
-    console.log('⌨️ Typing stats event received in main:', stats);
+  // Startup verification
+  setTimeout(() => {
+    console.log('📊 Event system ready with listeners:', Object.keys(eventEmitter._events || {}).length);
+  }, 1000);
+
+  // Handle enhanced stats from the new system monitor
+  eventEmitter.on(EVT_ENHANCED_STATS, (stats) => {
     
     if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('enhanced-stats', stats);
+    }
+    
+    // Cache enhanced stats for ESP32 sending
+    lastEnhancedStats = stats;
+    
+      // STATS ONLY - No animation commands (animations now driven by keypress events only)
+      if (esp32SerialManager && esp32SerialManager.getConnectionStatus().isConnected) {
+        console.log('📊 Sending stats only (no animations) via original ESP32 commands');
+        sendEnhancedStatsToESP32(stats);
+      } else {
+        console.log('📊 ESP32 NOT CONNECTED - stats not sent');
+      }
+  });
+  
+  eventEmitter.on('typing-stats', (stats) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('typing-stats', stats);
-      console.log('⌨️ Typing stats sent to renderer');
     }
     
     // Cache typing stats for combined sending
     lastTypingStats = stats;
+  });
+
+  // CONTINUOUS TYPING EFFECTS: Handle 5-second threshold for click effects
+  eventEmitter.on('typing-effects', (effectData) => {
+    if (esp32SerialManager && esp32SerialManager.getConnectionStatus().isConnected) {
+      if (effectData.action === 'enable') {
+        // Use new keypress-compatible command for effects
+        esp32SerialManager.sendCommand('KEYPRESS_EFFECTS_ON', 'high');
+        console.log('✨ Enabled typing effects after 5 seconds of continuous typing');
+      } else if (effectData.action === 'disable') {
+        // Return to normal typing state
+        esp32SerialManager.sendCommand('KEYPRESS_EFFECTS_OFF', 'high');
+        console.log('✨ Disabled typing effects - returned to normal');
+      }
+    } else {
+      console.log('✨ Effects command not sent - ESP32 not connected');
+    }
+  });
+
+  // CONTINUOUS TYPING HAPPY FACE: Handle 10-second threshold for happy face
+  eventEmitter.on('typing-happy-face', (happyData) => {
+    if (esp32SerialManager && esp32SerialManager.getConnectionStatus().isConnected) {
+      if (happyData.action === 'enable') {
+        // Use new keypress-compatible command for happy face + effects
+        esp32SerialManager.sendCommand('KEYPRESS_HAPPY_ON', 'high');
+        console.log('😊 Enabled happy face after 10 seconds of continuous typing');
+      } else if (happyData.action === 'disable') {
+        // Disable happy face + effects
+        esp32SerialManager.sendCommand('KEYPRESS_HAPPY_OFF', 'high');
+        console.log('😊 Disabled happy face - returned to normal');
+      }
+    } else {
+      console.log('😊 Happy face command not sent - ESP32 not connected');
+    }
+  });
+
+  // KEYPRESS-DRIVEN ANIMATION: Listen for animation frame events
+  eventEmitter.on('animation-frame', (frameData) => {
+    if (esp32SerialManager && esp32SerialManager.getConnectionStatus().isConnected) {
+      sendAnimationFrame(frameData, frameData.isIdle || false);
+    }
   });
   
   // Handle keyboard fallback notifications
@@ -198,21 +291,119 @@ function setupEventForwarding() {
     }
   });
   
-  // FAST STATS SENDING - Responsive like Python app
-  setInterval(() => {
-    if (esp32SerialManager && esp32SerialManager.getConnectionStatus().isConnected) {
-      // Send stats more frequently during active typing (like Python app)
-      const isTypingActive = lastTypingStats && lastTypingStats.isActive;
-      esp32SerialManager.sendCombinedStats(lastSystemStats, lastTypingStats);
+  // OLD ANIMATION SYSTEM DISABLED - Using pure keypress-driven animations only
+  // setInterval(() => {
+  //   if (esp32SerialManager && esp32SerialManager.getConnectionStatus().isConnected) {
+  //     // Send WPM for display purposes only (animations handled by keypress events)
+  //     const wpm = Math.round(lastTypingStats.wpm || 0);
+  //     esp32SerialManager.sendCommand(`WPM:${wpm}`, 'low'); // Lower priority since display-only
+  //   }
+  // }, 1000); // DISABLED: WPM display updates interfering with keypress animations
+  
+  // Track last sent configuration to avoid flooding ESP32
+  let lastSentConfig = '';
+  
+  // Function to send enhanced stats to ESP32 using dynamic protocol
+  function sendEnhancedStatsToESP32(stats) {
+    
+    try {
+
+      
+      // Send configuration ONLY when it actually changes
+      const configString = currentStatsConfig.join(',');
+      if (configString !== lastSentConfig) {
+        esp32SerialManager.sendCommand(`STATS_CONFIG:${configString}`);
+        lastSentConfig = configString;
+        console.log('📡 Sent new STATS_CONFIG to ESP32:', configString);
+      }
+      
+      // Prepare stat values in the order of configuration
+      const values = currentStatsConfig.map(statType => {
+        let value = 0;
+        switch(statType) {
+          case 'cpu':
+            value = Math.round(stats.cpu?.usage || 0);
+            break;
+          case 'cpu_temp':
+            value = Math.round(stats.cpu?.temperature || 0);
+            break;
+          case 'memory':
+          case 'ram':
+            value = Math.round(stats.memory?.usage || 0);
+            break;
+          case 'gpu':
+            value = Math.round(stats.gpu?.usage || 0);
+            break;
+          case 'gpu_temp':
+            value = Math.round(stats.gpu?.temperature || 0);
+            break;
+          // Removed storage, network, and uptime cases - not used in LHM 5-metric configuration
+          default:
+            value = 0;
+        }
+        // DEBUG: Log each stat extraction
+
+        return value;
+      });
+      
+      // Send data
+      const dataString = values.join(',');
+
+      esp32SerialManager.sendCommand(`STATS_DATA:${dataString}`);
+      
+    } catch (error) {
+      console.error('❌ Failed to send enhanced stats to ESP32:', error);
     }
-  }, 1000); // 1 second for responsive animations (was 2000ms)
+  }
+
+  // SINGLE PAW TAP: One keypress = immediate paw down + paw up sequence
+  function sendAnimationFrame(frameData, isIdle = false) {
+    try {
+      if (isIdle || frameData.frame === 'IDLE') {
+        // Just send idle command
+        esp32SerialManager.sendCommand('PAW_IDLE', 'high');
+        console.log(`🎬 IDLE: Both paws up`);
+        return;
+      }
+
+      if (frameData.action === 'single_tap') {
+        // Send immediate paw tap sequence: paw down then paw up
+        const frame = frameData.frame;
+        let pawDownCommand, pawDownMsg;
+        
+        switch(frame) {
+          case 'LEFT_PAW':
+            pawDownCommand = 'PAW_FRAME:0'; // Left paw down
+            pawDownMsg = 'LEFT PAW';
+            break;
+          case 'RIGHT_PAW':
+            pawDownCommand = 'PAW_FRAME:2'; // Right paw down
+            pawDownMsg = 'RIGHT PAW';
+            break;
+        }
+        
+        // Send paw down immediately
+        esp32SerialManager.sendCommand(pawDownCommand, 'high');
+        console.log(`🎬 ${pawDownMsg} TAP: Down`);
+        
+        // Send paw up after a brief visible delay (makes tap visible)
+        setTimeout(() => {
+          esp32SerialManager.sendCommand('PAW_FRAME:1', 'high'); // Both paws up
+          console.log(`🎬 ${pawDownMsg} TAP: Up (complete)`);
+        }, 200); // 200ms delay for more visible tap
+      }
+      
+    } catch (error) {
+      console.error('❌ Failed to send animation frame:', error);
+    }
+  }
   
   // Auto-start monitoring when app is ready
   setTimeout(async () => {
     try {
       console.log('🚀 Auto-starting system monitoring...');
       if (systemMonitor) {
-        const result = await systemMonitor.startMonitoring(2000); // 2-second intervals
+        const result = await systemMonitor.startMonitoring(2000); // 2000ms intervals for better performance
         console.log('✅ System monitoring result:', result);
         console.log('📊 System monitor isMonitoring:', systemMonitor.isActive());
         
@@ -224,7 +415,7 @@ function setupEventForwarding() {
         setTimeout(async () => {
           try {
             const testStats = await systemMonitor.getCurrentStats();
-            console.log('🧪 Test system stats after startup:', testStats);
+
           } catch (testError) {
             console.error('❌ System monitoring test failed:', testError);
           }
@@ -244,7 +435,7 @@ function setupEventForwarding() {
         setTimeout(() => {
           try {
             const testKbStats = keyboardMonitor.getCurrentStats();
-            console.log('🧪 Test keyboard stats after startup:', testKbStats);
+
           } catch (testError) {
             console.error('❌ Keyboard monitoring test failed:', testError);
           }
@@ -269,8 +460,179 @@ function setupEventForwarding() {
   });
 }
 
+// ===== LHM (LibreHardwareMonitor) Process Management =====
+
+/**
+ * Check if LHM is available via WMI namespace
+ */
+async function checkLHMAvailability() {
+  return new Promise((resolve) => {
+    // More robust check: both process AND WMI data
+    const psScript = `
+      try {
+        # Check if LHM process is running
+        $process = Get-Process -Name "LibreHardwareMonitor" -ErrorAction Stop
+        
+        # Check if WMI data is available
+        $sensors = Get-WmiObject -Namespace "${LHM_CONFIG.wmiNamespace}" -Class Sensor -ErrorAction Stop | Select-Object -First 1
+        
+        if ($sensors) {
+          Write-Output "available"
+        } else {
+          Write-Output "unavailable"
+        }
+      } catch {
+        Write-Output "unavailable"
+      }
+    `;
+    
+    execFile('powershell', ['-NoProfile', '-Command', psScript], {
+      windowsHide: true,
+      timeout: LHM_CONFIG.healthCheckTimeoutMs
+    }, (error, stdout, stderr) => {
+      const isAvailable = stdout && stdout.trim() === 'available';
+      if (LHM_CONFIG.debugMode) {
+        console.log('🔍 LHM availability check:', isAvailable ? 'AVAILABLE' : 'UNAVAILABLE');
+        console.log('🔍 LHM check stdout:', stdout?.trim() || '[empty]');
+        if (error) console.log('🔍 LHM check error:', error.message);
+      }
+      resolve(isAvailable);
+    });
+  });
+}
+
+/**
+ * Start LHM if needed and available
+ */
+async function startLHMIfNeeded() {
+  try {
+    // Check if LHM is already running
+    const isAvailable = await checkLHMAvailability();
+    if (isAvailable) {
+      console.log('✅ LHM already running and available');
+      lhmProcessManager.isAvailable = true;
+      lhmProcessManager.isRunning = true;
+      return true;
+    }
+    
+    // Determine bundled LHM path - force development path since we put LHM in build/
+    const resourcesPath = path.join(__dirname, 'build');
+    const lhmPath = path.join(resourcesPath, 'LibreHardwareMonitor', 'LibreHardwareMonitor.exe');
+    
+    if (LHM_CONFIG.debugMode) {
+      console.log('🔍 LHM path resolution:', { resourcesPath, lhmPath, isDev: !process.resourcesPath });
+    }
+    
+    // Check if bundled LHM exists
+    if (!fs.existsSync(lhmPath)) {
+      console.warn('⚠️ LHM not bundled at:', lhmPath);
+      console.warn('⚠️ User must install LHM manually for temperature/GPU monitoring');
+      return false;
+    }
+    
+    console.log('🚀 Starting bundled LHM:', lhmPath);
+    
+    // Spawn LHM process
+    const lhmProcess = spawn(lhmPath, [], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true
+    });
+    
+    lhmProcess.on('error', (error) => {
+      console.error('❌ LHM process error:', error);
+      lhmProcessManager.isRunning = false;
+    });
+    
+    lhmProcess.on('exit', (code) => {
+      console.log('ℹ️ LHM process exited with code:', code);
+      lhmProcessManager.isRunning = false;
+      lhmProcessManager.childProcess = null;
+    });
+    
+    // Store reference if we should terminate on quit
+    if (LHM_CONFIG.terminateOnQuit) {
+      lhmProcessManager.childProcess = lhmProcess;
+    } else {
+      lhmProcess.unref(); // Allow app to exit without waiting for LHM
+    }
+    
+    lhmProcessManager.isRunning = true;
+    
+    // Wait for LHM to initialize
+    console.log('⏳ Waiting for LHM to initialize...');
+    for (let i = 0; i < 10; i++) {
+      await new Promise(resolve => setTimeout(resolve, 500));
+      const isNowAvailable = await checkLHMAvailability();
+      if (isNowAvailable) {
+        console.log('✅ LHM started and sensors available');
+        lhmProcessManager.isAvailable = true;
+        return true;
+      }
+    }
+    
+    console.warn('⚠️ LHM started but sensors not available within timeout');
+    return false;
+    
+  } catch (error) {
+    console.error('❌ Failed to start LHM:', error);
+    return false;
+  }
+}
+
+/**
+ * Stop LHM if we started it
+ */
+async function stopLHMIfWeStartedIt() {
+  if (LHM_CONFIG.terminateOnQuit && lhmProcessManager.childProcess) {
+    try {
+      console.log('🛑 Terminating LHM process...');
+      // Use SIGINT for cross-platform compatibility (SIGTERM is problematic on Windows)
+      lhmProcessManager.childProcess.kill('SIGINT');
+      lhmProcessManager.childProcess = null;
+      lhmProcessManager.isRunning = false;
+      lhmProcessManager.isAvailable = false;
+    } catch (error) {
+      console.error('❌ Failed to terminate LHM:', error);
+    }
+  } else {
+    console.log('ℹ️ Leaving LHM running as configured');
+  }
+}
+
+/**
+ * Initialize LHM integration
+ */
+async function initializeLHM() {
+  try {
+    console.log('🔧 Initializing LHM integration...');
+    
+    if (!LHM_CONFIG.autoStart) {
+      console.log('ℹ️ LHM auto-start disabled, checking availability only');
+      lhmProcessManager.isAvailable = await checkLHMAvailability();
+      return;
+    }
+    
+    const success = await startLHMIfNeeded();
+    if (success) {
+      console.log('✅ LHM integration initialized successfully');
+    } else {
+      console.log('⚠️ LHM integration failed - will use systeminformation fallback');
+    }
+    
+  } catch (error) {
+    console.error('❌ LHM initialization error:', error);
+    lhmProcessManager.isAvailable = false;
+  }
+}
+
 // App event handlers
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
+  // Initialize LHM before other modules if enabled
+  if (LHM_CONFIG.enabled && process.platform === 'win32') {
+    await initializeLHM();
+  }
+  
   // Initialize modules first
   initializeModules();
   
@@ -297,8 +659,13 @@ app.on('window-all-closed', () => {
 });
 
 // Handle app quit
-app.on('before-quit', () => {
+app.on('before-quit', async () => {
   isQuitting = true;
+  
+  // Stop LHM if we started it
+  if (LHM_CONFIG.enabled && process.platform === 'win32') {
+    await stopLHMIfWeStartedIt();
+  }
 });
 
 // Security: Prevent new window creation
@@ -599,6 +966,81 @@ ipcMain.handle('reset-settings', async () => {
   } catch (error) {
     console.error('Reset settings error:', error);
     throw error;
+  }
+});
+
+// Enhanced Settings Handler for Dynamic Stats
+ipcMain.handle('apply-enhanced-settings', async (event, settings) => {
+  try {
+    console.log('🎛️ Applying enhanced settings received');
+    
+    // Update stats configuration
+    if (settings.selectedStats && Array.isArray(settings.selectedStats)) {
+      const oldConfig = [...currentStatsConfig];
+      currentStatsConfig = settings.selectedStats;
+      console.log('📊 Stats config changed from', oldConfig, 'to', currentStatsConfig);
+      
+      // Send configuration to ESP32 if connected
+      if (esp32SerialManager && esp32SerialManager.getConnectionStatus().isConnected) {
+        const configString = currentStatsConfig.join(',');
+        console.log('📡 Sending STATS_CONFIG to ESP32:', configString);
+        
+        try {
+          await esp32SerialManager.sendCommand(`STATS_CONFIG:${configString}`);
+          console.log('✅ Successfully sent stats configuration to ESP32');
+          
+          // Immediately send current stats if available
+          if (lastEnhancedStats && currentStatsConfig.length > 0) {
+            console.log('📊 Immediately sending current enhanced stats...');
+            sendEnhancedStatsToESP32(lastEnhancedStats);
+          }
+        } catch (error) {
+          console.error('❌ Failed to send STATS_CONFIG to ESP32:', error);
+        }
+      } else {
+        console.log('⚠️ ESP32 not connected - stats configuration will be sent when connected');
+        console.log('🔍 Connection status:', esp32SerialManager?.getConnectionStatus());
+      }
+    }
+    
+    // Apply basic display settings
+    if (esp32SerialManager && esp32SerialManager.getConnectionStatus().isConnected) {
+      if (settings.showWpm !== undefined) {
+        await esp32SerialManager.sendCommand(`DISPLAY_WPM:${settings.showWpm ? 'ON' : 'OFF'}`);
+      }
+      if (settings.showTime !== undefined) {
+        await esp32SerialManager.sendCommand(`DISPLAY_TIME:${settings.showTime ? 'ON' : 'OFF'}`);
+      }
+      if (settings.timeFormat !== undefined) {
+        await esp32SerialManager.sendCommand(`TIME_FORMAT:${settings.timeFormat}`);
+      }
+      if (settings.sleepTimeout !== undefined) {
+        await esp32SerialManager.sendCommand(`SLEEP_TIMEOUT:${settings.sleepTimeout}`);
+      }
+    }
+    
+    return { success: true };
+  } catch (error) {
+    console.error('❌ Failed to apply enhanced settings:', error);
+    return { success: false, error: error.message };
+  }
+});
+
+// LHM Status Handler
+ipcMain.handle('get-lhm-status', async (event) => {
+  try {
+    return {
+      isAvailable: lhmProcessManager.isAvailable,
+      isRunning: lhmProcessManager.isRunning,
+      consecutiveFailures: lhmProcessManager.consecutiveFailures
+    };
+  } catch (error) {
+    console.error('Get LHM status error:', error);
+    return {
+      isAvailable: false,
+      isRunning: false,
+      consecutiveFailures: 999
+    };
   }
 });
 

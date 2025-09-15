@@ -25,11 +25,30 @@ class KeyboardMonitor {
             lastKeystrokeTime: 0
         };
         
-        // FAST ANIMATION TIMING - Like Python app
+        // KEYPRESS-DRIVEN ANIMATION SYSTEM
         this.lastWPMUpdate = 0;
         this.wpmUpdateThrottle = 50; // Very fast updates during typing (was 500ms)
         this.idleTimeout = 1000; // 1 second idle timeout like Python app
         this.typingActive = false; // Track active typing state
+        
+        // SIMPLIFIED: Animation state machine for keypress-driven animations
+        this.animationFrames = ['LEFT_PAW', 'RIGHT_PAW']; // Just 2 frames: alternate left/right
+        this.currentFrameIndex = 0; // Start with LEFT_PAW
+        this.lastAnimationFrame = 'LEFT_PAW';
+        this.animationIdleTimeout = 1000; // Return to idle after 1 second
+        
+        // PREVENT HELD KEY REPEATS: Simple cooldown system
+        this.keyRepeatCooldown = new Map(); // Prevent rapid repeated triggers
+        
+        // CONTINUOUS TYPING DURATION TRACKING for effects and happy face
+        this.continuousTypingStartTime = null; // When current continuous session started
+        this.lastTypingTime = 0; // Timestamp of last keystroke
+        this.continuousTypingThresholds = {
+            effects: 5000,    // 5 seconds for click effects (TYPING_FAST)
+            happyFace: 10000  // 10 seconds for happy face (STREAK_ON)
+        };
+        this.effectsActive = false;   // Track if effects are currently active
+        this.happyFaceActive = false; // Track if happy face is currently active
         
         // Fallback mode flag
         this.fallbackMode = false;
@@ -58,10 +77,12 @@ class KeyboardMonitor {
                 // Initialize the global keyboard listener
                 this.keyboardListener = new GlobalKeyboardListener();
                 
-                // Add event listener for key down events
+                // Add event listener for key down and up events
                 this.keyboardListener.addListener((event, name) => {
                     if (event.state === 'DOWN') {
-                        this.handleKeyPress({ name });
+                        this.handleKeyDown({ name });
+                    } else if (event.state === 'UP') {
+                        this.handleKeyUp({ name });
                     }
                 });
                 
@@ -193,13 +214,62 @@ class KeyboardMonitor {
     }
 
     /**
-     * Handle individual key press - IMMEDIATE RESPONSE LIKE PYTHON APP
+     * Handle key down event - PREVENT HELD KEY REPEATS
      */
-    handleKeyPress(keyEvent) {
+    handleKeyDown(keyEvent) {
         try {
             const now = Date.now();
             
+            // Filter out non-typing keys (modifiers, function keys, etc.)
+            const typingKeyResult = this.getTypingKey(keyEvent);
+            if (!typingKeyResult || typingKeyResult === null || typingKeyResult === false) {
+                return;
+            }
 
+            // SIMPLE COOLDOWN: Just prevent rapid repeated presses of the same key
+            const lastTrigger = this.keyRepeatCooldown.get(typingKeyResult) || 0;
+            if (now - lastTrigger < 100) { // 100ms cooldown per key (shorter)
+                console.log(`🚫 Key "${typingKeyResult}" blocked - too rapid (${now - lastTrigger}ms)`);
+                return;
+            }
+            this.keyRepeatCooldown.set(typingKeyResult, now);
+
+            console.log(`✅ Key "${typingKeyResult}" accepted`);
+            
+            // Process the key press
+            this.handleKeyPress(keyEvent, now);
+
+        } catch (error) {
+            console.error('Error handling key down:', error);
+        }
+    }
+
+    /**
+     * Handle key up event - CLEAR COOLDOWN FASTER
+     */
+    handleKeyUp(keyEvent) {
+        try {
+            // Filter out non-typing keys (modifiers, function keys, etc.)
+            const typingKeyResult = this.getTypingKey(keyEvent);
+            if (!typingKeyResult || typingKeyResult === null || typingKeyResult === false) {
+                return;
+            }
+
+            // Clear cooldown when key is released to allow immediate re-press
+            this.keyRepeatCooldown.delete(typingKeyResult);
+            console.log(`🔓 Key "${typingKeyResult}" released - cooldown cleared`);
+
+        } catch (error) {
+            console.error('Error handling key up:', error);
+        }
+    }
+
+    /**
+     * Handle individual key press - IMMEDIATE RESPONSE LIKE PYTHON APP
+     */
+    handleKeyPress(keyEvent, timestamp = null) {
+        try {
+            const now = timestamp || Date.now();
             
             // Filter out non-typing keys (modifiers, function keys, etc.)
             const typingKeyResult = this.getTypingKey(keyEvent);
@@ -220,13 +290,17 @@ class KeyboardMonitor {
             // IMMEDIATE TYPING ACTIVATION - Like Python app
             if (!this.typingActive) {
                 this.typingActive = true;
-    
             }
+            
+            // CONTINUOUS TYPING DURATION TRACKING: Update timing and check thresholds
+            this.updateContinuousTypingTracking(now);
+
+            // KEYPRESS-DRIVEN ANIMATION: Advance to next frame on each keypress
+            this.advanceAnimationFrame();
 
             // Set session start time if this is the first keystroke
             if (!this.currentSession.startTime) {
                 this.currentSession.startTime = now;
-    
             }
 
             // FAST WPM UPDATES during active typing - No throttling like Python app
@@ -393,7 +467,12 @@ class KeyboardMonitor {
         if (this.typingActive && timeSinceLastKey > this.idleTimeout) {
             this.typingActive = false;
             this.currentSession.currentWPM = 0;
-
+            
+            // CONTINUOUS TYPING: Reset duration tracking when going idle
+            this.resetContinuousTyping();
+            
+            // KEYPRESS-DRIVEN ANIMATION: Return to idle animation frame
+            this.resetAnimationToIdle();
             
             // Emit immediate idle state
             this.calculateAndEmitWPM();
@@ -420,17 +499,139 @@ class KeyboardMonitor {
                 isActive: this.typingActive // Use actual typing state like Python app
             };
             
-            // Enhanced debug logging for WPM troubleshooting
-            if (this.typingActive || wpm > 0) {
-                const recentCount = Math.min(this.keystrokes.length, 8);
-    
-            }
+            // WPM troubleshooting can be enabled if needed
+            // if (this.typingActive || wpm > 0) {
+            //     console.log(`WPM: ${wmp}, Active: ${this.typingActive}, Keystrokes: ${this.keystrokes.length}`);
+            // }
             
             this.eventEmitter.emit('typing-stats', statsData);
 
         } catch (error) {
             console.error('❌ Error calculating WPM:', error);
         }
+    }
+
+    /**
+     * Update continuous typing duration tracking and emit effects/happy face events
+     */
+    updateContinuousTypingTracking(now) {
+        // Update last typing time
+        this.lastTypingTime = now;
+        
+        // Start continuous typing session if not already started
+        if (!this.continuousTypingStartTime) {
+            this.continuousTypingStartTime = now;
+            console.log('🏁 Continuous typing session started');
+        }
+        
+        // Calculate duration of continuous typing
+        const duration = now - this.continuousTypingStartTime;
+        
+        // Check for 5-second threshold (effects)
+        if (duration >= this.continuousTypingThresholds.effects && !this.effectsActive) {
+            this.effectsActive = true;
+            console.log('✨ 5 seconds of continuous typing - activating effects');
+            
+            // Emit event for effects activation
+            this.eventEmitter.emit('typing-effects', {
+                action: 'enable',
+                duration: duration,
+                timestamp: now
+            });
+        }
+        
+        // Check for 10-second threshold (happy face)
+        if (duration >= this.continuousTypingThresholds.happyFace && !this.happyFaceActive) {
+            this.happyFaceActive = true;
+            console.log('😊 10 seconds of continuous typing - activating happy face');
+            
+            // Emit event for happy face activation
+            this.eventEmitter.emit('typing-happy-face', {
+                action: 'enable',
+                duration: duration,
+                timestamp: now
+            });
+        }
+        
+        // Debug logging for tracking
+        if (duration > 1000 && duration % 1000 < 50) { // Log every second (with 50ms tolerance)
+            console.log(`⏱️ Continuous typing: ${Math.round(duration/1000)}s (effects: ${this.effectsActive}, happy: ${this.happyFaceActive})`);
+        }
+    }
+
+    /**
+     * Reset continuous typing tracking
+     */
+    resetContinuousTyping() {
+        const wasActive = this.effectsActive || this.happyFaceActive;
+        
+        this.continuousTypingStartTime = null;
+        this.lastTypingTime = 0;
+        
+        // Reset effects if they were active
+        if (this.effectsActive) {
+            this.effectsActive = false;
+            console.log('✨ Effects deactivated - typing stopped');
+            this.eventEmitter.emit('typing-effects', {
+                action: 'disable',
+                timestamp: Date.now()
+            });
+        }
+        
+        // Reset happy face if it was active
+        if (this.happyFaceActive) {
+            this.happyFaceActive = false;
+            console.log('😊 Happy face deactivated - typing stopped');
+            this.eventEmitter.emit('typing-happy-face', {
+                action: 'disable',
+                timestamp: Date.now()
+            });
+        }
+        
+        if (wasActive) {
+            console.log('🔄 Continuous typing session reset');
+        }
+    }
+
+    /**
+     * Single paw tap action on keypress (immediate down + up sequence)
+     */
+    advanceAnimationFrame() {
+        // Determine which paw to use (alternate between left and right)
+        const pawToUse = this.animationFrames[this.currentFrameIndex];
+        
+        // Send immediate paw tap sequence: paw down then both up
+        this.eventEmitter.emit('animation-frame', {
+            frame: pawToUse,
+            frameIndex: this.currentFrameIndex,
+            timestamp: Date.now(),
+            action: 'single_tap' // Signal this is a single immediate tap
+        });
+        
+        // Move to next paw for next keypress
+        this.currentFrameIndex = (this.currentFrameIndex + 1) % this.animationFrames.length;
+        this.lastAnimationFrame = pawToUse;
+        
+        console.log(`🎬 Single paw tap: ${pawToUse} (next will be ${this.animationFrames[this.currentFrameIndex]})`);
+    }
+
+    /**
+     * Reset animation to idle state (both paws up)
+     */
+    resetAnimationToIdle() {
+        // Reset to start of sequence but mark as idle
+        this.currentFrameIndex = 0; // Reset to LEFT_PAW for next keypress
+        this.lastAnimationFrame = 'IDLE'; // Special idle state
+        
+        // Emit idle animation frame
+        this.eventEmitter.emit('animation-frame', {
+            frame: this.lastAnimationFrame,
+            frameIndex: this.currentFrameIndex,
+            timestamp: Date.now(),
+            isIdle: true
+        });
+        
+        console.log(`🎬 Animation reset to idle - next keypress will be LEFT_PAW`);
     }
 
     /**
@@ -511,6 +712,13 @@ class KeyboardMonitor {
         this.keystrokes = [];
         this.typingActive = false; // Reset typing state
         this.previousWPM = 0; // Reset WPM smoothing cache
+        
+        // Clear key cooldown tracking
+        this.keyRepeatCooldown.clear();
+        
+        // Reset continuous typing tracking
+        this.resetContinuousTyping();
+        
         console.log('Typing session reset');
     }
 

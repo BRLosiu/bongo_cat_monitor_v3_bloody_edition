@@ -33,9 +33,9 @@ BongoCatSettings settings;
 
 TFT_eSPI tft = TFT_eSPI();
 
-// LVGL display buffer
+// LVGL display buffer - CRITICAL FIX: Increased from 2,400 to 24,000 pixels
 static lv_disp_draw_buf_t draw_buf;
-static lv_color_t buf[SCREEN_WIDTH * 10];
+static lv_color_t buf[SCREEN_WIDTH * 100];  // 24,000 pixels (31% of 240x320 screen)
 
 // Animation system with sprites
 sprite_manager_t sprite_manager;
@@ -290,24 +290,457 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
 
 // Update WPM display (system stats now handled by dynamic display)
 void updateWPM(int wpm) {
-    wmp_speed = wpm;
+    wpm_speed = wpm;
     
     if (wpm_label) {
         lv_label_set_text_fmt(wpm_label, "WPM: %d", wpm);
     }
 }
 
-// Placeholder for new dynamic stats system
+// ============================================================================
+// DYNAMIC STATS DISPLAY SYSTEM
+// ============================================================================
+
+// Stat types enumeration
+enum StatType {
+    STAT_NONE = 0,
+    STAT_CPU = 1,
+    STAT_CPU_TEMP = 2,
+    STAT_MEMORY = 3,
+    STAT_GPU = 4,
+    STAT_GPU_TEMP = 5,
+    STAT_STORAGE = 6,
+    STAT_NETWORK = 7,
+    STAT_UPTIME = 8
+};
+
+// Individual stat information
+struct StatInfo {
+    StatType type;
+    String label;
+    String value;
+    String unit;
+    lv_obj_t* label_obj;
+    bool active;
+};
+
+// Layout position
+struct StatPosition {
+    int x;
+    int y;
+    int width;
+    int height;
+    int font_size;
+};
+
+// Global dynamic stats arrays
+const int MAX_DYNAMIC_STATS = 6; // Maximum 6 stats - change this constant to adjust array size
+StatInfo dynamicStatsArray[MAX_DYNAMIC_STATS];
+StatPosition dynamicPositions[MAX_DYNAMIC_STATS];
+int activeDynamicStatsCount = 0;
+
+// Forward declarations
+lv_color_t getDynamicStatColor(StatType type);
+
+// Stats positioning configuration - Portrait orientation (240px wide × 320px tall)
+// Screen: 240px total width
+// Left section: 5-115px (110px wide)  
+// Gap: 115-135px (20px gap for better separation)
+// Right section: 135-235px (100px wide, 5px margin from edge)
+const int LEFT_SECTION_START = 5;     // Start of left section
+const int LEFT_SECTION_WIDTH = 110;   // Width of left section
+const int RIGHT_SECTION_START = 135;  // Start of right section (moved 10px right)
+const int RIGHT_SECTION_WIDTH = 100;  // Width of right section (reduced to maintain margin)
+const int STATS_TOP_Y = 5;           // Y position when WPM/Time disabled
+const int STATS_BELOW_Y = 30;        // Y position when WPM/Time enabled (more space)
+const int STAT_HEIGHT = 18;          // Height of each stat line (slightly smaller)
+const int STAT_LINE_SPACING = 20;    // Spacing between stat lines (tighter)
+// SCREEN_WIDTH is already defined as 240 at the top of the file
+
+// Dynamic stats configuration function
 void configureDynamicStats(String config) {
-    // TODO: Implement dynamic stats configuration
-    // Format: STATS_CONFIG:cpu,gpu_temp,ram,network
-    Serial.println("📊 Dynamic stats config: " + config);
+    // Validate input
+    if (config.length() == 0) {
+        return;
+    }
+    
+    // Only clear if configuration actually changed (CRITICAL: prevents unnecessary object recreation)
+    static String lastConfig = "";
+    if (config == lastConfig) {
+        Serial.println("🔄 DEBUG: STATS_CONFIG unchanged, skipping reconfiguration");
+        return; // Same configuration, no need to reconfigure
+    }
+    
+    Serial.println("🔧 DEBUG: STATS_CONFIG changed, reconfiguring display");
+    Serial.print("Old: "); Serial.println(lastConfig);
+    Serial.print("New: "); Serial.println(config);
+    lastConfig = config;
+    
+    // Clear existing stats and allow cleanup time
+    clearDynamicStats();
+    delay(100); // Give LVGL time to process deletions properly
+    
+    // Parse configuration string (e.g., "cpu,memory,gpu_temp")
+    activeDynamicStatsCount = 0;
+    int startIndex = 0;
+    int commaIndex = config.indexOf(',');
+    
+    while (commaIndex > 0 && activeDynamicStatsCount < MAX_DYNAMIC_STATS) {
+        String statName = config.substring(startIndex, commaIndex);
+        statName.trim();
+        
+        if (addDynamicStat(statName, activeDynamicStatsCount)) {
+            activeDynamicStatsCount++;
+        }
+        
+        startIndex = commaIndex + 1;
+        commaIndex = config.indexOf(',', startIndex);
+    }
+    
+    // Handle last stat (no comma after)
+    if (startIndex < config.length() && activeDynamicStatsCount < MAX_DYNAMIC_STATS) {
+        String statName = config.substring(startIndex);
+        statName.trim();
+        
+        if (addDynamicStat(statName, activeDynamicStatsCount)) {
+            activeDynamicStatsCount++;
+        }
+    }
+    
+    if (activeDynamicStatsCount > 0) {
+        // Calculate layout and create display objects
+        calculateDynamicLayout();
+        createDynamicDisplayObjects();
+    }
 }
 
 void updateDynamicStats(String data) {
-    // TODO: Implement dynamic stats data updates
-    // Format: STATS_DATA:45,72,67,125.5
-    Serial.println("📊 Dynamic stats data: " + data);
+    // Validate input
+    if (data.length() == 0 || activeDynamicStatsCount == 0) {
+        return;
+    }
+    
+    // Parse data string (e.g., "45,67,72")
+    int valueIndex = 0;
+    int startIndex = 0;
+    int commaIndex = data.indexOf(',');
+    
+    while (commaIndex > 0 && valueIndex < activeDynamicStatsCount) {
+        String value = data.substring(startIndex, commaIndex);
+        value.trim();
+        updateDynamicStatValue(valueIndex, value);
+        valueIndex++;
+        
+        startIndex = commaIndex + 1;
+        commaIndex = data.indexOf(',', startIndex);
+    }
+    
+    // Handle last value
+    if (startIndex < data.length() && valueIndex < activeDynamicStatsCount) {
+        String value = data.substring(startIndex);
+        value.trim();
+        updateDynamicStatValue(valueIndex, value);
+    }
+    
+    // Refresh display
+    refreshDynamicDisplay();
+}
+
+// Helper function to add a stat by name - returns true if successful
+bool addDynamicStat(String statName, int index) {
+    statName.toLowerCase();
+    statName.trim();
+    
+    if (statName == "cpu") {
+        dynamicStatsArray[index].type = STAT_CPU;
+        dynamicStatsArray[index].label = "CPU";
+        dynamicStatsArray[index].unit = "%";
+    } else if (statName == "cpu_temp") {
+        dynamicStatsArray[index].type = STAT_CPU_TEMP;
+        dynamicStatsArray[index].label = "CT";
+        dynamicStatsArray[index].unit = "C";
+    } else if (statName == "memory" || statName == "ram") {
+        dynamicStatsArray[index].type = STAT_MEMORY;
+        dynamicStatsArray[index].label = "RAM";
+        dynamicStatsArray[index].unit = "%";
+    } else if (statName == "gpu") {
+        dynamicStatsArray[index].type = STAT_GPU;
+        dynamicStatsArray[index].label = "GPU";
+        dynamicStatsArray[index].unit = "%";
+    } else if (statName == "gpu_temp") {
+        dynamicStatsArray[index].type = STAT_GPU_TEMP;
+        dynamicStatsArray[index].label = "GT";
+        dynamicStatsArray[index].unit = "C";
+    } else if (statName == "storage" || statName == "disk") {
+        dynamicStatsArray[index].type = STAT_STORAGE;
+        dynamicStatsArray[index].label = "SSD";
+        dynamicStatsArray[index].unit = "%";
+    } else if (statName == "network" || statName == "net") {
+        dynamicStatsArray[index].type = STAT_NETWORK;
+        dynamicStatsArray[index].label = "NET";
+        dynamicStatsArray[index].unit = "";
+    } else if (statName == "uptime") {
+        dynamicStatsArray[index].type = STAT_UPTIME;
+        dynamicStatsArray[index].label = "UP";
+        dynamicStatsArray[index].unit = "h";
+    } else {
+        // Unknown stat type - skip
+        dynamicStatsArray[index].type = STAT_NONE;
+        return false;
+    }
+    
+    dynamicStatsArray[index].active = true;
+    dynamicStatsArray[index].value = "0";
+    dynamicStatsArray[index].label_obj = NULL;
+    return true;
+}
+
+// Calculate optimal layout for current number of stats
+void calculateDynamicLayout() {
+    switch (activeDynamicStatsCount) {
+        case 1:
+            layoutSingleStat();
+            break;
+        case 2:
+            layoutDualStats();
+            break;
+        case 3:
+            layoutTripleStats();
+            break;
+        case 4:
+            layoutQuadStats();
+            break;
+        case 5:
+            layoutPentaStats();
+            break;
+        case 6:
+            layoutHexaStats();
+            break;
+        default:
+            break;
+    }
+}
+
+// Layout algorithms - using left/right sections with dynamic Y positioning
+// Determine Y position based on WPM/Time visibility
+int getStatsYPosition() {
+    // Check if WPM or Time are enabled (using global settings)
+    return (settings.show_wpm || settings.show_time) ? STATS_BELOW_Y : STATS_TOP_Y;
+}
+
+void layoutSingleStat() {
+    // Single stat: positioned in left section
+    int yPos = getStatsYPosition();
+    dynamicPositions[0] = {
+        LEFT_SECTION_START,         // x: left section
+        yPos,                       // y: dynamic based on WPM/Time
+        LEFT_SECTION_WIDTH,         // width: full left section
+        STAT_HEIGHT,                // height: single line
+        16                          // font size
+    };
+}
+
+void layoutDualStats() {
+    // Two stats: left and right sections
+    int yPos = getStatsYPosition();
+    
+    dynamicPositions[0] = {LEFT_SECTION_START, yPos, LEFT_SECTION_WIDTH, STAT_HEIGHT, 16};
+    dynamicPositions[1] = {RIGHT_SECTION_START, yPos, RIGHT_SECTION_WIDTH, STAT_HEIGHT, 16};
+}
+
+void layoutTripleStats() {
+    // Three stats: 2 on top (left/right), 1 on bottom (left)
+    int yPos = getStatsYPosition();
+    
+    // Top row: left and right
+    dynamicPositions[0] = {LEFT_SECTION_START, yPos, LEFT_SECTION_WIDTH, STAT_HEIGHT, 14};
+    dynamicPositions[1] = {RIGHT_SECTION_START, yPos, RIGHT_SECTION_WIDTH, STAT_HEIGHT, 14};
+    
+    // Bottom row: left only
+    dynamicPositions[2] = {LEFT_SECTION_START, yPos + STAT_LINE_SPACING, LEFT_SECTION_WIDTH, STAT_HEIGHT, 14};
+}
+
+void layoutQuadStats() {
+    // Four stats: 2 rows × 2 columns (left/right sections)
+    int yPos = getStatsYPosition();
+    
+    // First row
+    dynamicPositions[0] = {LEFT_SECTION_START, yPos, LEFT_SECTION_WIDTH, STAT_HEIGHT, 14};
+    dynamicPositions[1] = {RIGHT_SECTION_START, yPos, RIGHT_SECTION_WIDTH, STAT_HEIGHT, 14};
+    
+    // Second row
+    dynamicPositions[2] = {LEFT_SECTION_START, yPos + STAT_LINE_SPACING, LEFT_SECTION_WIDTH, STAT_HEIGHT, 14};
+    dynamicPositions[3] = {RIGHT_SECTION_START, yPos + STAT_LINE_SPACING, RIGHT_SECTION_WIDTH, STAT_HEIGHT, 14};
+}
+
+void layoutPentaStats() {
+    // Five stats: 2 + 2 + 1 layout
+    int yPos = getStatsYPosition();
+    
+    // First row: left and right
+    dynamicPositions[0] = {LEFT_SECTION_START, yPos, LEFT_SECTION_WIDTH, STAT_HEIGHT, 12};
+    dynamicPositions[1] = {RIGHT_SECTION_START, yPos, RIGHT_SECTION_WIDTH, STAT_HEIGHT, 12};
+    
+    // Second row: left and right
+    dynamicPositions[2] = {LEFT_SECTION_START, yPos + STAT_LINE_SPACING, LEFT_SECTION_WIDTH, STAT_HEIGHT, 12};
+    dynamicPositions[3] = {RIGHT_SECTION_START, yPos + STAT_LINE_SPACING, RIGHT_SECTION_WIDTH, STAT_HEIGHT, 12};
+    
+    // Third row: left only (centered)
+    dynamicPositions[4] = {LEFT_SECTION_START, yPos + 2 * STAT_LINE_SPACING, LEFT_SECTION_WIDTH, STAT_HEIGHT, 12};
+}
+
+void layoutHexaStats() {
+    // Six stats: 3 rows × 2 columns (left/right sections)
+    int yPos = getStatsYPosition();
+    
+    // First row
+    dynamicPositions[0] = {LEFT_SECTION_START, yPos, LEFT_SECTION_WIDTH, STAT_HEIGHT, 12};
+    dynamicPositions[1] = {RIGHT_SECTION_START, yPos, RIGHT_SECTION_WIDTH, STAT_HEIGHT, 12};
+    
+    // Second row
+    dynamicPositions[2] = {LEFT_SECTION_START, yPos + STAT_LINE_SPACING, LEFT_SECTION_WIDTH, STAT_HEIGHT, 12};
+    dynamicPositions[3] = {RIGHT_SECTION_START, yPos + STAT_LINE_SPACING, RIGHT_SECTION_WIDTH, STAT_HEIGHT, 12};
+    
+    // Third row
+    dynamicPositions[4] = {LEFT_SECTION_START, yPos + 2 * STAT_LINE_SPACING, LEFT_SECTION_WIDTH, STAT_HEIGHT, 12};
+    dynamicPositions[5] = {RIGHT_SECTION_START, yPos + 2 * STAT_LINE_SPACING, RIGHT_SECTION_WIDTH, STAT_HEIGHT, 12};
+}
+
+// Create LVGL display objects
+void createDynamicDisplayObjects() {
+    for (int i = 0; i < activeDynamicStatsCount; i++) {
+        if (dynamicStatsArray[i].active && dynamicStatsArray[i].label_obj == NULL) {
+            // Create label object
+            dynamicStatsArray[i].label_obj = lv_label_create(screen);
+            
+            if (dynamicStatsArray[i].label_obj == NULL) {
+                // Memory allocation failed, deactivate this stat
+                dynamicStatsArray[i].active = false;
+                continue;
+            }
+            
+            // Use only one font to avoid issues
+            lv_obj_set_style_text_font(dynamicStatsArray[i].label_obj, &lv_font_unscii_16, 0);
+            
+            // Set color based on stat type
+            lv_color_t color = getDynamicStatColor(dynamicStatsArray[i].type);
+            lv_obj_set_style_text_color(dynamicStatsArray[i].label_obj, color, 0);
+            
+            // Position and size the label with bounds checking
+            int x = constrain(dynamicPositions[i].x, 0, SCREEN_WIDTH - 50);
+            int y = constrain(dynamicPositions[i].y, 0, SCREEN_HEIGHT - 20);
+            int w = constrain(dynamicPositions[i].width, 10, SCREEN_WIDTH - x);
+            int h = constrain(dynamicPositions[i].height, 10, SCREEN_HEIGHT - y);
+            
+            lv_obj_set_pos(dynamicStatsArray[i].label_obj, x, y);
+            lv_obj_set_size(dynamicStatsArray[i].label_obj, w, h);
+            
+            // Configure for stability
+            lv_obj_set_style_text_align(dynamicStatsArray[i].label_obj, LV_TEXT_ALIGN_LEFT, 0);
+            lv_obj_clear_flag(dynamicStatsArray[i].label_obj, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+            lv_label_set_long_mode(dynamicStatsArray[i].label_obj, LV_LABEL_LONG_CLIP);
+            
+            // Set initial text
+            updateDynamicStatDisplay(i);
+        }
+    }
+    
+    // Request screen refresh (non-blocking) - PERFORMANCE FIX
+    lv_obj_invalidate(screen);
+    // Removed lv_refr_now() - let main loop handle refresh timing
+}
+
+// Update a specific stat value
+void updateDynamicStatValue(int index, String value) {
+    if (index < activeDynamicStatsCount && dynamicStatsArray[index].active) {
+        dynamicStatsArray[index].value = value;
+    }
+}
+
+// Update display for a specific stat
+void updateDynamicStatDisplay(int index) {
+    if (index >= 0 && index < activeDynamicStatsCount && 
+        dynamicStatsArray[index].active && 
+        dynamicStatsArray[index].label_obj != NULL) {
+        
+        // Build display text safely with length limits
+        String displayText = "";
+        displayText.reserve(32); // Pre-allocate to prevent fragmentation
+        
+        // Ensure all components are valid strings
+        String label = dynamicStatsArray[index].label;
+        String value = dynamicStatsArray[index].value;
+        String unit = dynamicStatsArray[index].unit;
+        
+        // Limit string lengths to prevent overflow
+        if (label.length() > 8) label = label.substring(0, 8);
+        if (value.length() > 8) value = value.substring(0, 8);
+        if (unit.length() > 4) unit = unit.substring(0, 4);
+        
+        displayText = label + ":" + value + unit;
+        
+        // Additional safety check on final string length
+        if (displayText.length() > 30) {
+            displayText = displayText.substring(0, 30);
+        }
+        
+        // Set text only if object is still valid
+        if (dynamicStatsArray[index].label_obj != NULL) {
+            lv_label_set_text(dynamicStatsArray[index].label_obj, displayText.c_str());
+        }
+    }
+}
+
+// Refresh all stat displays
+void refreshDynamicDisplay() {
+    for (int i = 0; i < activeDynamicStatsCount; i++) {
+        updateDynamicStatDisplay(i);
+    }
+}
+
+// Get color for stat type
+lv_color_t getDynamicStatColor(StatType type) {
+    switch (type) {
+        case STAT_CPU:
+        case STAT_CPU_TEMP:
+            return lv_color_hex(0x0066CC); // Blue
+        case STAT_MEMORY:
+            return lv_color_hex(0x009900); // Green
+        case STAT_GPU:
+        case STAT_GPU_TEMP:
+            return lv_color_hex(0xFF6600); // Orange
+        case STAT_STORAGE:
+            return lv_color_hex(0x9900CC); // Purple
+        case STAT_NETWORK:
+            return lv_color_hex(0x00CC99); // Teal
+        case STAT_UPTIME:
+            return lv_color_hex(0x666666); // Gray
+        default:
+            return lv_color_black();
+    }
+}
+
+// Clear all dynamic stats
+void clearDynamicStats() {
+    // Delete LVGL objects properly
+    for (int i = 0; i < MAX_DYNAMIC_STATS; i++) {
+        if (dynamicStatsArray[i].label_obj != NULL) {
+            // Hide object before deletion to prevent rendering artifacts
+            lv_obj_add_flag(dynamicStatsArray[i].label_obj, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_del(dynamicStatsArray[i].label_obj);
+            dynamicStatsArray[i].label_obj = NULL;
+        }
+        dynamicStatsArray[i].active = false;
+        dynamicStatsArray[i].type = STAT_NONE;
+        dynamicStatsArray[i].value = "0";
+        dynamicStatsArray[i].label = "";
+        dynamicStatsArray[i].unit = "";
+    }
+    activeDynamicStatsCount = 0;
+    
+    // Request screen refresh after clearing objects (non-blocking) - PERFORMANCE FIX
+    lv_obj_invalidate(screen);
+    // Removed lv_refr_now() - let main loop handle refresh timing
 }
 
 // Update time display  
@@ -405,7 +838,7 @@ void updateDisplayVisibility() {
         } else {
             lv_obj_add_flag(wpm_label, LV_OBJ_FLAG_HIDDEN);
         }
-        Serial.println("⌨️ WPM visibility updated: " + String(settings.show_wpm ? "ON" : "OFF"));
+
     }
     
     if (time_label) {
@@ -414,7 +847,7 @@ void updateDisplayVisibility() {
         } else {
             lv_obj_add_flag(time_label, LV_OBJ_FLAG_HIDDEN);
         }
-        Serial.println("🕐 Time visibility updated: " + String(settings.show_time ? "ON" : "OFF"));
+
     }
 }
 
@@ -550,8 +983,8 @@ void handleSerialCommands() {
             
         } else if (command.startsWith("WPM:")) {
             // Handle WPM display updates
-            wmp_speed = command.substring(4).toInt();
-            updateWPM(wmp_speed);
+            wpm_speed = command.substring(4).toInt();
+            updateWPM(wpm_speed);
             
         } else if (command.startsWith("STATS_CONFIG:")) {
             // Handle dynamic stats configuration
@@ -565,6 +998,89 @@ void handleSerialCommands() {
             
         } else if (command == "PING") {
             Serial.println("PONG");
+            
+        } else if (command.startsWith("PAW_FRAME:")) {
+            // KEYPRESS-DRIVEN ANIMATION: Direct paw frame control (MANUAL OVERRIDE)
+            String frame_str = command.substring(10);
+            uint8_t frame = frame_str.toInt();
+            
+            // Set typing state if not already active
+            if (sprite_manager.current_state != ANIM_STATE_TYPING_NORMAL && 
+                sprite_manager.current_state != ANIM_STATE_TYPING_FAST &&
+                sprite_manager.current_state != ANIM_STATE_TYPING_SLOW) {
+                sprite_manager_set_state(&sprite_manager, ANIM_STATE_TYPING_NORMAL, current_time);
+            }
+            
+            // Set specific paw frame (0=left down, 1=both up, 2=right down, 3=both up)
+            if (frame <= 3) {
+                sprite_manager.paw_frame = frame;
+                // DISABLE automatic animation cycling for manual control
+                sprite_manager.paw_animation_active = false;
+                sprite_manager.paw_timer = current_time;
+                
+                // Manually update paw sprite AND effects for immediate response
+                switch (frame) {
+                    case 0:  // Left paw down
+                        sprite_manager.current_sprites[LAYER_PAWS] = v2_get_sprite(SPRITE_LEFTPAWDOWN);
+                        // Show left click effect for fast typing or streak mode
+                        if (sprite_manager.current_state == ANIM_STATE_TYPING_FAST || 
+                            sprite_manager.current_state == ANIM_STATE_TYPING_STREAK ||
+                            sprite_manager.is_streak_mode) {
+                            sprite_manager.current_sprites[LAYER_EFFECTS] = v2_get_sprite(SPRITE_LEFT_CLICK_EFFECT);
+                        } else {
+                            sprite_manager.current_sprites[LAYER_EFFECTS] = NULL;
+                        }
+                        break;
+                    case 1:  // Both paws up
+                    case 3:  // Both paws up (rest position)
+                        sprite_manager.current_sprites[LAYER_PAWS] = v2_get_sprite(SPRITE_TWOPAWSUP);
+                        sprite_manager.current_sprites[LAYER_EFFECTS] = NULL;  // No effects during rest
+                        break;
+                    case 2:  // Right paw down
+                        sprite_manager.current_sprites[LAYER_PAWS] = v2_get_sprite(SPRITE_RIGHTPAWDOWN);
+                        // Show right click effect for fast typing or streak mode
+                        if (sprite_manager.current_state == ANIM_STATE_TYPING_FAST || 
+                            sprite_manager.current_state == ANIM_STATE_TYPING_STREAK ||
+                            sprite_manager.is_streak_mode) {
+                            sprite_manager.current_sprites[LAYER_EFFECTS] = v2_get_sprite(SPRITE_RIGHT_CLICK_EFFECT);
+                        } else {
+                            sprite_manager.current_sprites[LAYER_EFFECTS] = NULL;
+                        }
+                        break;
+                }
+                Serial.println("🎬 Manual paw frame set to: " + String(frame) + " (auto-cycle disabled)");
+            }
+            
+        } else if (command == "PAW_IDLE") {
+            // KEYPRESS-DRIVEN ANIMATION: Return to idle state
+            sprite_manager_set_state(&sprite_manager, ANIM_STATE_IDLE_STAGE1, current_time);
+            Serial.println("🎬 Animation reset to idle");
+            
+        } else if (command == "KEYPRESS_EFFECTS_ON") {
+            // KEYPRESS-DRIVEN ANIMATION: Enable effects for keypress system
+            sprite_manager_set_state(&sprite_manager, ANIM_STATE_TYPING_FAST, current_time);
+            sprite_manager.paw_animation_active = false; // Keep manual control
+            Serial.println("✨ Keypress effects enabled (TYPING_FAST state)");
+            
+        } else if (command == "KEYPRESS_EFFECTS_OFF") {
+            // KEYPRESS-DRIVEN ANIMATION: Disable effects for keypress system
+            sprite_manager_set_state(&sprite_manager, ANIM_STATE_TYPING_NORMAL, current_time);
+            sprite_manager.paw_animation_active = false; // Keep manual control
+            Serial.println("✨ Keypress effects disabled (TYPING_NORMAL state)");
+            
+        } else if (command == "KEYPRESS_HAPPY_ON") {
+            // KEYPRESS-DRIVEN ANIMATION: Enable happy face + effects for keypress system
+            sprite_manager.is_streak_mode = true;
+            sprite_manager_set_state(&sprite_manager, ANIM_STATE_TYPING_FAST, current_time);
+            sprite_manager.paw_animation_active = false; // Keep manual control
+            Serial.println("😊 Keypress happy face + effects enabled");
+            
+        } else if (command == "KEYPRESS_HAPPY_OFF") {
+            // KEYPRESS-DRIVEN ANIMATION: Disable happy face + effects for keypress system
+            sprite_manager.is_streak_mode = false;
+            sprite_manager_set_state(&sprite_manager, ANIM_STATE_TYPING_NORMAL, current_time);
+            sprite_manager.paw_animation_active = false; // Keep manual control
+            Serial.println("😊 Keypress happy face + effects disabled");
             
         } else if (command.startsWith("ANIM:")) {
             // Handle specific animation commands from tester
@@ -589,18 +1105,18 @@ void handleSerialCommands() {
             String value = command.substring(12);
             settings.show_wpm = (value == "ON");
             updateDisplayVisibility();
-            Serial.println("⌨️ WPM display: " + value);
+
             
         } else if (command.startsWith("DISPLAY_TIME:")) {
             String value = command.substring(13);
             settings.show_time = (value == "ON");
             updateDisplayVisibility();
-            Serial.println("🕐 Time display: " + value);
+
             
         } else if (command.startsWith("TIME_FORMAT:")) {
             String format = command.substring(12);
             settings.time_format_24h = (format == "24");
-            Serial.println("🕐 Time format: " + format + " hour");
+
             
         } else if (command.startsWith("SLEEP_TIMEOUT:")) {
             int timeout = command.substring(14).toInt();
@@ -2175,6 +2691,9 @@ void createBongoCat() {
     lv_obj_set_style_text_font(time_label, &lv_font_unscii_16, 0);
     lv_obj_set_style_text_color(time_label, lv_color_black(), 0);
     lv_obj_align(time_label, LV_ALIGN_TOP_RIGHT, -5, 5);
+    
+    // Initialize dynamic stats system with LHM-optimized configuration
+    configureDynamicStats("cpu,cpu_temp,memory,gpu,gpu_temp");
     
     // Initial render
     sprite_render_layers(&sprite_manager, cat_canvas, millis());

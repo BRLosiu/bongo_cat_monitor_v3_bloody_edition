@@ -10,6 +10,7 @@ body {
     background: #f8f9fa;
     color: #212529;
     overflow-x: hidden;
+    min-width: 350px;
 }
 
 /* App container */
@@ -299,9 +300,9 @@ body {
 .modal-content {
     background: white;
     border-radius: 12px;
-    width: 90%;
-    max-width: 500px;
-    max-height: 80vh;
+    width: 95%;
+    max-width: 900px;
+    max-height: 90vh;
     overflow: hidden;
     box-shadow: 0 20px 40px rgba(0, 0, 0, 0.3);
     display: flex;
@@ -1799,4 +1800,475 @@ body {
         flex-direction: column;
         width: 100%;
     }
+}
+
+/* ============================================================================
+   ENHANCED STATS CONFIGURATION STYLES
+   ============================================================================ */
+
+/* Stats selection container - improved responsive design */
+.stats-selection-container {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 1.5rem;
+    min-height: 400px;
+    max-width: 100%;
+    overflow-x: hidden;
+}
+
+/* Stats selector panel */
+.stats-selector {
+    background: #f8f9fa;
+    border-radius: 8px;
+    padding: 1.5rem;
+    border: 1px solid #e9ecef;
+}
+
+.selector-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 1.5rem;
+    padding-bottom: 1rem;
+    border-bottom: 1px solid #dee2e6;
+}
+
+.selector-header h4 {
+    color: #495057;
+    font-size: 1.1rem;
+    margin: 0;
+}
+
+.stats-counter {
+    background: #007bff;
+    color: white;
+    padding: 0.25rem 0.75rem;
+    border-radius: 16px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    transition: all 0.3s ease;
+    box-shadow: 0 2px 4px rgba(0, 123, 255, 0.3);
+}
+
+.stats-counter.has-selection {
+    background: #28a745;
+    box-shadow: 0 2px 8px rgba(40, 167, 69, 0.4);
+    animation: pulse 2s infinite;
+}
+
+.stats-counter.full {
+    background: #dc3545;
+    box-shadow: 0 2px 8px rgba(220, 53, 69, 0.4);
+}
+
+@keyframes pulse {
+    0% { transform: scale(1); }
+    50% { transform: scale(1.05); }
+    100% { transform: scale(1); }
+}
+
+/* Selected stats summary */
+.selected-stats-summary {
+    margin: 1rem 0;
+    padding: 1rem;
+    background: linear-gradient(135deg, #f8fff9 0%, #e8f5e8 100%);
+    border: 1px solid #28a745;
+    border-radius: 8px;
+    animation: slideDown 0.3s ease;
+}
+
+.summary-header {
+    font-size: 0.9rem;
+    font-weight: 600;
+    color: #28a745;
+    margin-bottom: 0.5rem;
+}
+
+.summary-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+}
+
+.summary-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    padding: 0.25rem 0.5rem;
+    background: #28a745;
+    color: white;
+    border-radius: 12px;
+    font-size: 0.8rem;
+    font-weight: 500;
+}
+
+@keyframes slideDown {
+    from {
+        opacity: 0;
+        transform: translateY(-10px);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}
+
+/* Stats grid */
+.stats-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0.75rem;
+    margin-bottom: 1.5rem;
+}
+
+.stat-option {
+    position: relative;
+}
+
+.stat-label {
+    display: flex;
+    align-items: center;
+    padding: 0.75rem;
+    background: white;
+    border: 2px solid #e9ecef;
+    border-radius: 8px;
+    cursor: pointer;
+    transition: all 0.2s ease;
+    position: relative;
+}
+
+.stat-label:hover {
+    border-color: #007bff;
+    background: #f8f9ff;
+    transform: translateY(-1px);
+    box-shadow: 0 2px 8px rgba(0, 123, 255, 0.15);
+}
+
+.stat-label input[type="checkbox"] {
+    position: absolute;
+    opacity: 0;
+    width: 0;
+    height: 0;
+}
+
+.stat-option input[type="checkbox"]:checked + .stat-label {
+    border-color: #28a745;
+    background: linear-gradient(135deg, #f8fff9 0%, #e8f5e8 100%);
+    box-shadow: 0 3px 15px rgba(40, 167, 69, 0.3);
+    position: relative;
+}
+
+.stat-option input[type="checkbox"]:checked + .stat-label::before {
+    content: "✓";
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    width: 20px;
+    height: 20px;
+    background: #28a745;
+    color: white;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    font-weight: bold;
+    z-index: 1;
+}
+
+.stat-option input[type="checkbox"]:checked + .stat-label .stat-name {
+    font-weight: 600;
+    color: #28a745;
+}
+
+.stat-option input[type="checkbox"]:checked + .stat-label .stat-icon {
+    filter: brightness(1.2);
+}
+
+.stat-option input[type="checkbox"]:disabled + .stat-label {
+    opacity: 0.5;
+    cursor: not-allowed;
+    background: #f8f9fa;
+}
+
+.stat-icon {
+    font-size: 1.2rem;
+    margin-right: 0.5rem;
+    min-width: 24px;
+    text-align: center;
+}
+
+.stat-name {
+    flex: 1;
+    font-size: 0.9rem;
+    font-weight: 500;
+    color: #495057;
+    transition: all 0.2s ease;
+}
+
+.stat-unit {
+    font-size: 0.8rem;
+    color: #6c757d;
+    font-weight: 400;
+    margin-left: 0.25rem;
+}
+
+/* Preset configurations */
+.preset-configs {
+    border-top: 1px solid #dee2e6;
+    padding-top: 1rem;
+}
+
+.preset-configs h5 {
+    color: #495057;
+    font-size: 0.9rem;
+    margin-bottom: 0.75rem;
+    font-weight: 600;
+}
+
+.preset-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+}
+
+.btn-small {
+    padding: 0.375rem 0.75rem;
+    font-size: 0.8rem;
+    border-radius: 4px;
+}
+
+/* Stats preview panel */
+.stats-preview {
+    background: #f8f9fa;
+    border-radius: 8px;
+    padding: 1.5rem;
+    border: 1px solid #e9ecef;
+    display: flex;
+    flex-direction: column;
+}
+
+.stats-preview h4 {
+    color: #495057;
+    font-size: 1.1rem;
+    margin-bottom: 1rem;
+    text-align: center;
+}
+
+.esp32-preview-container {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+}
+
+/* ESP32 screen preview */
+.esp32-screen {
+    width: 240px;    /* ESP32 total width */
+    height: 320px;   /* ESP32 total height */
+    background: #000;
+    border-radius: 8px;
+    border: 2px solid #333;
+    position: relative;
+    overflow: hidden;
+    transform: scale(0.6); /* Scale down for UI */
+    transform-origin: center;
+    margin-bottom: 1rem;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
+}
+
+.esp32-screen::before {
+    content: '';
+    position: absolute;
+    top: -2px;
+    left: -2px;
+    right: -2px;
+    bottom: -2px;
+    background: linear-gradient(45deg, #666, #333);
+    border-radius: 10px;
+    z-index: -1;
+}
+
+.preview-content {
+    position: absolute;
+    top: 25px;     /* STATS_BELOW_Y - will be adjusted by JS based on WPM/Time */
+    left: 0px;     /* Full width container */
+    width: 240px;  /* Full screen width */
+    height: 70px;  /* Height for up to 3 rows */
+    display: grid;
+    grid-template-columns: 110px 5px 115px; /* left section, gap, right section */
+    grid-template-rows: repeat(3, 22px); /* 3 rows for up to 6 stats */
+    gap: 0px;      /* No additional gap */
+    align-items: start;
+}
+
+.preview-note {
+    color: #666;
+    font-size: 0.8rem;
+    text-align: center;
+    opacity: 0.7;
+}
+
+/* Preview stat displays */
+.preview-stat {
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 4px;
+    padding: 4px 8px;
+    margin: 2px;
+    color: #fff;
+    font-size: 0.7rem;
+    font-family: 'Courier New', monospace;
+    text-align: center;
+    min-width: 60px;
+    transition: all 0.3s ease;
+}
+
+.preview-stat.cpu { color: #66ccff; }
+.preview-stat.cpu_temp { color: #66ccff; }
+.preview-stat.memory { color: #99ff99; }
+.preview-stat.gpu { color: #ffaa66; }
+.preview-stat.gpu_temp { color: #ffaa66; }
+
+.preview-stat.uptime { color: #cccccc; }
+
+/* Preview layout styles - horizontal bar layout for small area */
+/* Layout styles are now handled by grid positioning in .preview-content */
+
+.preview-stat {
+    font-size: 0.7rem;
+    padding: 2px 4px;
+    background: rgba(255, 255, 255, 0.1);
+    border-radius: 3px;
+    text-align: left;
+    white-space: nowrap;
+    width: 100%;      /* Fill grid cell */
+    height: 18px;     /* Match STAT_HEIGHT */
+    line-height: 14px; /* Center text vertically */
+    overflow: hidden;
+    margin: 1px 5px;  /* Small margin within grid cell */
+    box-sizing: border-box;
+}
+
+/* Grid positioning for different stat counts */
+.preview-stat:nth-child(1) { grid-column: 1; grid-row: 1; } /* Left section, row 1 */
+.preview-stat:nth-child(2) { grid-column: 3; grid-row: 1; } /* Right section, row 1 */
+.preview-stat:nth-child(3) { grid-column: 1; grid-row: 2; } /* Left section, row 2 */
+.preview-stat:nth-child(4) { grid-column: 3; grid-row: 2; } /* Right section, row 2 */
+.preview-stat:nth-child(5) { grid-column: 1; grid-row: 3; } /* Left section, row 3 */
+.preview-stat:nth-child(6) { grid-column: 3; grid-row: 3; } /* Right section, row 3 */
+
+/* Special case for single stat - only use left section */
+.preview-content:has(.preview-stat:nth-child(1):last-child) .preview-stat:nth-child(1) {
+    grid-column: 1;
+    grid-row: 1;
+}
+
+/* All layouts now use the horizontal bar style defined above */
+
+/* Preview info */
+.preview-info {
+    text-align: center;
+    color: #6c757d;
+}
+
+.preview-dimensions {
+    font-size: 0.8rem;
+    margin-bottom: 0.25rem;
+}
+
+.preview-layout {
+    font-size: 0.7rem;
+    color: #007bff;
+    font-weight: 500;
+}
+
+/* WPM and Time overlay in preview - match ESP32 positioning */
+.preview-wpm {
+    position: absolute;
+    top: 5px;     /* DISPLAY_START_Y - 60 */
+    left: 5px;    /* DISPLAY_START_X */
+    font-size: 0.6rem;
+    color: #fff;
+    background: rgba(0, 0, 0, 0.5);
+    padding: 2px 6px;
+    border-radius: 3px;
+}
+
+.preview-time {
+    position: absolute;
+    top: 5px;      /* Match ESP32 positioning */
+    right: 5px;    /* Match ESP32 positioning */
+    font-size: 0.6rem;
+    color: #fff;
+    background: rgba(0, 0, 0, 0.5);
+    padding: 2px 6px;
+    border-radius: 3px;
+}
+
+/* Responsive adjustments */
+@media (max-width: 1200px) {
+    .stats-selection-container {
+        gap: 1rem;
+    }
+}
+
+@media (max-width: 900px) {
+    .stats-selection-container {
+        grid-template-columns: 1fr;
+        gap: 1rem;
+    }
+    
+    .esp32-screen {
+        transform: scale(0.5);
+        margin: 0.5rem auto;
+    }
+    
+    .stats-grid {
+        grid-template-columns: 1fr;
+    }
+}
+
+/* Enhanced stat icons with colors */
+.cpu-icon { color: #0066cc; }
+.temp-icon { color: #ff6b35; }
+.memory-icon { color: #00aa44; }
+.gpu-icon { color: #ff6600; }
+
+.uptime-icon { color: #666666; }
+
+/* LHM Status Indicator */
+.lhm-status {
+    margin-top: 8px;
+    padding: 4px 8px;
+    border-radius: 4px;
+    background: rgba(0, 0, 0, 0.1);
+    font-size: 12px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+}
+
+.lhm-status.available {
+    background: rgba(76, 175, 80, 0.2);
+    color: #4CAF50;
+}
+
+.lhm-status.unavailable {
+    background: rgba(244, 67, 54, 0.2);
+    color: #F44336;
+}
+
+.lhm-status.checking {
+    background: rgba(255, 193, 7, 0.2);
+    color: #FFC107;
+}
+
+.status-icon {
+    font-size: 14px;
+}
+
+.status-text {
+    font-weight: 500;
 }
