@@ -24,131 +24,175 @@
 
         <!-- Main Content -->
         <main class="app-main">
-            <!-- Connection Section -->
-            <section class="card">
-                <h2>Device Connection</h2>
-                <div class="connection-controls">
-                    <select id="portSelect" class="port-select">
-                        <option value="">Select ESP32 Port...</option>
-                    </select>
-                    <button id="connectBtn" class="btn btn-primary">Connect</button>
-                    <button id="refreshBtn" class="btn btn-secondary">Refresh</button>
-                </div>
-                <div class="connection-info" id="connectionInfo">
-                    <p>Select a port and click Connect to start monitoring</p>
-                </div>
-            </section>
-
-            <!-- Stats Section -->
-            <section class="card">
-                <h2>Live Stats</h2>
-                <div class="stats-grid">
-                    <div class="stat-item">
-                        <label>Typing Speed</label>
-                        <span class="stat-value" id="wpmValue">0 WPM</span>
-                    </div>
-                    <div class="stat-item">
-                        <label>Current Time</label>
-                        <span class="stat-value" id="timeValue">--:--</span>
-                    </div>
-                    <div class="stat-item">
-                        <label>Enhanced Stats</label>
-                        <span class="stat-value" id="enhancedStatsValue">Configure below →</span>
-                    </div>
-                </div>
-            </section>
-
-            <!-- Controls Section -->
-            <section class="card">
-                <h2>Controls</h2>
-                <div class="control-buttons">
-                    <button id="settingsBtn" class="btn btn-secondary">
-                        Display Settings
-                    </button>
-                </div>
-            </section>
-
-            <!-- Skin Manager -->
-            <section class="card skin-manager-card">
-                <h2>Skin Manager</h2>
-                
-                <!-- Current Active Skin -->
-                <div class="active-skin-section">
-                    <h3>Active Skin</h3>
-                    <div class="active-skin-display">
-                        <div class="skin-preview-container">
-                            <div class="skin-preview-image" id="activeSkinPreview">
-                                <div class="preview-placeholder">No preview available</div>
+            <div class="app-main__grid">
+                <div class="app-main__column app-main__column--primary">
+                    <section class="card card-alert" id="keyboardPermissionBanner" aria-live="polite" style="display:none;">
+                        <div class="permission-banner">
+                            <div class="permission-banner__text">
+                                <h3 id="keyboardPermissionTitle">Keyboard Access Required</h3>
+                                <p id="keyboardPermissionMessage">macOS needs additional permissions to capture keystrokes.</p>
+                            </div>
+                            <div class="permission-banner__actions">
+                                <button id="keyboardPermissionRetry" class="btn btn-primary">Check Again</button>
                             </div>
                         </div>
-                        <div class="skin-details">
-                            <div class="skin-name" id="currentSkinName">Stock (Default)</div>
-                            <div class="skin-info">Currently loaded on device</div>
-                            <button id="resetToStockBtn" class="btn btn-secondary">
-                                Reset to Stock
+                    </section>
+
+                    <!-- Connection Section -->
+                    <section class="card card-connection">
+                        <h2>Device Connection</h2>
+                        <div class="connection-controls">
+                            <select id="portSelect" class="port-select">
+                                <option value="">Select ESP32 Port...</option>
+                            </select>
+                            <button id="connectBtn" class="btn btn-primary">Connect</button>
+                            <button id="refreshBtn" class="btn btn-secondary">Refresh</button>
+                        </div>
+                        <div class="connection-info" id="connectionInfo">
+                            <p>Select a port and click Connect to start monitoring</p>
+                        </div>
+                    </section>
+
+                    <!-- Stats Section -->
+                    <section class="card card-stats">
+                        <h2>Live Stats</h2>
+                <div class="stats-grid">
+                    <div class="stat-item">
+                        <span class="stat-item__label">Typing Speed</span>
+                        <span class="stat-value" id="wpmValue">-- WPM</span>
+                    </div>
+                    <div class="stat-item">
+                        <span class="stat-item__label">Current Time</span>
+                        <span class="stat-value" id="timeValue">--:--</span>
+                    </div>
+                    <div class="stat-item stat-item--device">
+                        <span class="stat-value" id="enhancedStatsValue" aria-live="polite">Waiting for stats…</span>
+                    </div>
+                </div>
+                        <p class="stat-note" id="statsLimitationsNote" style="display:none;">macOS limits live stats to CPU and memory.</p>
+                    </section>
+
+                    <!-- Controls Section -->
+                    <section class="card card-actions">
+                        <h2>Controls</h2>
+                        <div class="control-buttons">
+                            <button id="settingsBtn" class="btn btn-secondary">
+                                Display Settings
                             </button>
+                        </div>
+                    </section>
+                </div>
+
+                <div class="app-main__column app-main__column--secondary">
+                    <!-- Appearance Section -->
+                    <section class="card card-appearance">
+                        <div class="card-header card-header--subtle">
+                            <div>
+                                <h2>Appearance</h2>
+                                <p class="card-subtitle">Swap skins, add overlays, and remember your look across restarts.</p>
+                            </div>
+                        </div>
+                        <div class="appearance-grid">
+                            <div class="appearance-controls">
+                                <div class="appearance-field">
+                                    <label class="field-label" for="appearanceSkin">Skin</label>
+                                    <select id="appearanceSkin" class="setting-select">
+                                        <option value="stock">stock</option>
+                                        <option value="siamese">siamese</option>
+                                        <option value="cyber">cyber</option>
+                                        <option value="demon">demon</option>
+                                    </select>
+                                </div>
+                                <div class="appearance-field">
+                                    <label class="field-label" for="appearanceElement">Element Overlay</label>
+                                    <select id="appearanceElement" class="setting-select">
+                                        <option value="">OFF</option>
+                                        <option value="band">band</option>
+                                        <option value="basebal_hat">basebal_hat</option>
+                                        <option value="berserk">berserk</option>
+                                        <option value="gentelman">gentelman</option>
+                                        <option value="katana">katana</option>
+                                        <option value="kratos">kratos</option>
+                                        <option value="luffy">luffy</option>
+                                        <option value="mario_hat">mario_hat</option>
+                                        <option value="naruto_headband">naruto_headband</option>
+                                        <option value="wizard">wizard</option>
+                                        <option value="wizard2">wizard2</option>
+                                    </select>
+                                </div>
+                                <div class="appearance-toggle">
+                                    <label class="switch">
+                                        <input type="checkbox" id="rememberAppearance" checked>
+                                        <span class="switch-indicator"></span>
+                                        <span class="switch-label">Remember on startup</span>
+                                    </label>
+                                </div>
+                                <div class="appearance-tier">
+                                    <div class="appearance-tier__heading">
+                                        <span id="skinTierLabel" class="field-label">Unlock higher tiers</span>
+                                        <button id="showUnlockBtn" type="button" class="btn btn-outline btn-small" style="display:none;">Enter password</button>
+                                    </div>
+                                    <div class="appearance-tier__form" id="skinTierInputRow">
+                                        <input type="password" id="skinTierPassword" class="setting-input" placeholder="Enter tier password">
+                                        <button id="unlockSkinBtn" type="button" class="btn btn-secondary">Unlock</button>
+                                    </div>
+                                    <div id="skinTierStatus" class="helper-text info"></div>
+                                </div>
+                                <div class="appearance-preview__actions">
+                                    <button id="applyAppearanceBtn" class="btn btn-primary">Apply</button>
+                                    <button id="clearAppearanceBtn" class="btn btn-outline">Clear</button>
+                                </div>
+                            </div>
+                        </div>
+                    </section>
+
+                    <div class="supporter-stack">
+                        <div class="supporter-section supporter-section--chonky supporter-tier-trigger" aria-labelledby="chonkySupporterHeading" data-tier="chonky" role="button" tabindex="0">
+                            <div class="supporter-message supporter-message--chonky" id="chonkySupporterHeading">
+                                Thanks to all chonky cats
+                            </div>
+                            <div class="supporter-ticker supporter-ticker--chonky" id="chonkyTicker" aria-label="Chonky cat tier supporters">
+                                <div class="supporter-track" id="chonkyTrack" role="list"></div>
+                            </div>
+                        </div>
+
+                        <div class="supporter-section supporter-section--small supporter-tier-trigger" aria-labelledby="smallSupporterHeading" data-tier="small" role="button" tabindex="0">
+                            <div class="supporter-message supporter-message--small" id="smallSupporterHeading">
+                                Thanks to all small cats
+                            </div>
+                            <div class="supporter-ticker supporter-ticker--small" id="smallTicker" aria-label="Small cat tier supporters">
+                                <div class="supporter-track" id="smallTrack" role="list"></div>
+                            </div>
                         </div>
                     </div>
                 </div>
+            </div>
 
-                <!-- Available Skins -->
-                <div class="available-skins-section">
-                    <div class="section-header">
-                        <h3>Available Skins</h3>
-                        <div class="section-actions">
-                            <button id="refreshUploadedBtn" class="btn btn-outline">
-                                Refresh
-                            </button>
-                            <input type="file" id="transferFileInput" accept=".json,application/json" style="display: none;">
-                            <button id="selectTransferFileBtn" class="btn btn-primary">
-                                Upload New Skin
-                            </button>
-                        </div>
-                    </div>
-                    
-                    <!-- Upload Progress -->
-                    <div class="upload-progress" id="uploadProgress" style="display: none;">
-                        <div class="progress-header">
-                            <span class="progress-label">Uploading...</span>
-                            <span class="progress-percentage">0%</span>
-                        </div>
-                        <div class="progress-bar">
-                            <div class="progress-fill" id="progressFill"></div>
-                        </div>
-                        <div class="progress-details">
-                            <span id="progressMessage">Preparing upload...</span>
-                            <button id="cancelUploadBtn" class="btn btn-outline btn-small">Cancel</button>
-                        </div>
-                    </div>
-
-                    <!-- File Selection Status -->
-                    <div class="file-selection-status" id="fileSelectionStatus" style="display: none;">
-                        <span id="selectedTransferFileName" class="selected-file">No file selected</span>
-                        <button id="uploadTransferBtn" class="btn btn-success" disabled>
-                            Upload to Device
-                        </button>
-                    </div>
-
-                    <!-- Upload Status -->
-                    <div class="upload-status" id="uploadStatus"></div>
-                    
-                    <!-- Skins Grid -->
-                    <div class="skins-grid" id="uploadedSkinsList">
-                        <div class="no-skins">No custom skins uploaded yet</div>
-                    </div>
-                    
-                    <div class="section-footer">
-                        <button id="clearSkinsBtn" class="btn btn-outline btn-danger">
-                            Clear All Skins
-                        </button>
-                    </div>
-                </div>
-            </section>
+            <!-- Skin Manager removed -->
 
 
         </main>
 
+        <footer class="app-footer">
+            <div class="supporter-tier supporter-tier--gigacat supporter-tier-trigger" data-tier="gigacat" role="button" tabindex="0" aria-labelledby="gigacatSupporterHeading">
+                <div class="supporter-message supporter-message--gigacat" id="gigacatSupporterHeading" role="heading" aria-level="2">
+                    Thanks to all gigacats
+                </div>
+                <div class="supporter-ticker supporter-ticker--gigacat" id="supporterTicker" aria-label="Project supporters">
+                    <div class="supporter-track" id="supporterTrack" role="list"></div>
+                </div>
+            </div>
+        </footer>
 
+        <div class="supporter-overlay" id="supporterOverlay" data-state="hidden" aria-hidden="true">
+            <div class="supporter-overlay__backdrop" id="supporterOverlayBackdrop"></div>
+            <div class="supporter-overlay__panel" id="supporterOverlayPanel" role="dialog" aria-modal="true" aria-labelledby="supporterOverlayTitle" aria-describedby="supporterOverlayCount">
+                <button type="button" class="supporter-overlay__close" id="supporterOverlayClose" aria-label="Close supporter list">&times;</button>
+                <h2 class="supporter-overlay__title" id="supporterOverlayTitle"></h2>
+                <div class="supporter-overlay__count" id="supporterOverlayCount"></div>
+                <div class="supporter-overlay__list" id="supporterOverlayList" role="list"></div>
+            </div>
+        </div>
 
         <!-- Settings Modal (hidden by default) -->
         <div class="modal" id="settingsModal">
@@ -281,6 +325,14 @@
                                 <option value="24">24-hour</option>
                             </select>
                         </div>
+                        <div class="setting-group">
+                            <label for="brightnessLevel">Screen Brightness</label>
+                            <div class="slider-row">
+                                <input type="range" id="brightnessLevel" min="0" max="100" value="100">
+                                <span class="slider-value" id="brightnessLevelValue">100%</span>
+                            </div>
+                            <small class="help-text">Adjust TFT backlight level (applies on Apply/Save)</small>
+                        </div>
                     </div>
                     
                     <h3>Sleep Settings</h3>
@@ -289,6 +341,11 @@
                             <label for="sleepTimeout">Cat Sleep Timeout (minutes)</label>
                             <input type="number" id="sleepTimeout" min="1" max="60" value="5">
                             <small class="help-text">How long to wait before cat goes to sleep when no typing detected</small>
+                        </div>
+                        <div class="setting-group">
+                            <label for="autoDimTimeout">Auto Dim Brightness After (minutes)</label>
+                            <input type="number" id="autoDimTimeout" min="0" max="240" value="5">
+                            <small class="help-text" id="autoDimTimeoutHelp">0 disables auto dimming</small>
                         </div>
                     </div>
                 </div>

@@ -12,6 +12,7 @@ class ESP32SerialManager {
         this.parser = null;
         this.isConnected = false;
         this.currentPortPath = null;
+        this.currentBaudRate = null;
         this.reconnectAttempts = 0;
         this.maxReconnectAttempts = 3;
         this.reconnectTimer = null;
@@ -22,8 +23,8 @@ class ESP32SerialManager {
         this.isProcessingQueues = false;
         this.lastHighPriorityTime = 0;
         this.lastLowPriorityTime = 0;
-        this.highPriorityInterval = 50;   // CRITICAL FIX: Increased from 20ms to 50ms for ESP32 stability
-        this.lowPriorityInterval = 500;   // CRITICAL FIX: Increased from 150ms to 500ms to prevent flooding
+        this.highPriorityInterval = 10;   // Faster lane for uploads/animations
+        this.lowPriorityInterval = 500;   // Keep conservative for stats/settings
         
         // Command rate monitoring for performance analysis
         this.commandCount = 0;
@@ -81,7 +82,7 @@ class ESP32SerialManager {
             }
 
             const config = {
-                baudRate: options.baudRate || 115200,
+                baudRate: options.baudRate || 921600,
                 dataBits: 8,
                 stopBits: 1,
                 parity: 'none',
@@ -117,6 +118,7 @@ class ESP32SerialManager {
 
             this.currentPortPath = portPath;
             this.isConnected = true;
+            this.currentBaudRate = config.baudRate;
             this.reconnectAttempts = 0;
 
             // Wait for ESP32 to restart (critical for proper communication)
@@ -128,6 +130,20 @@ class ESP32SerialManager {
 
             // Send initial sync
             await this.sendInitialSync();
+
+            // Probe responsiveness and auto-fallback baud if needed
+            const responsive = await this.probeDeviceResponsive(1500);
+            if (!responsive) {
+                const altBaud = (config.baudRate === 921600) ? 115200 : 921600;
+                console.warn(`No response detected at ${config.baudRate} baud. Trying fallback baud ${altBaud}...`);
+                await this.reopenWithBaud(portPath, { ...config, baudRate: altBaud });
+                const responsiveAfter = await this.probeDeviceResponsive(2000);
+                if (!responsiveAfter) {
+                    console.warn('ESP32 still not responding after baud fallback. Continuing anyway.');
+                } else {
+                    console.log(`✅ Baud fallback successful: now using ${altBaud}`);
+                }
+            }
 
             // Emit connection event
             this.eventEmitter.emit('connection-change', {
@@ -144,6 +160,58 @@ class ESP32SerialManager {
             
             throw new Error(`Connection failed: ${error.message}`);
         }
+    }
+
+    async reopenWithBaud(portPath, config) {
+        await this.cleanup();
+        console.log(`Re-opening port ${portPath} at baud ${config.baudRate}...`);
+        this.port = new SerialPort({ path: portPath, ...config });
+        this.parser = this.port.pipe(new ReadlineParser({ delimiter: '\n' }));
+        this.setupEventHandlers();
+        await new Promise((resolve, reject) => {
+            this.port.on('open', () => resolve());
+            this.port.on('error', (error) => reject(error));
+        });
+        this.currentPortPath = portPath;
+        this.isConnected = true;
+        this.currentBaudRate = config.baudRate;
+        this.reconnectAttempts = 0;
+        console.log('Waiting 1.5 seconds after baud change...');
+        await this.sleep(1500);
+        try { await this.sendTestPing(); } catch {}
+        try { await this.sendInitialSync(); } catch {}
+    }
+
+    async probeDeviceResponsive(timeoutMs = 1500) {
+        // Probe using PING/PONG since skin commands are removed
+        try { await this.sendCommand('PING', 'high'); } catch {}
+        return await this.waitForResponsePrefixes(['PONG', 'READY:', 'UPLOAD_', 'FILE_', 'SESSION_'], timeoutMs)
+            .catch(() => false);
+    }
+
+    waitForResponsePrefixes(prefixes, timeoutMs = 1000) {
+        return new Promise((resolve, reject) => {
+            let timeoutId;
+            const onData = (data) => {
+                if (prefixes.some((p) => data.includes(p))) {
+                    cleanup();
+                    resolve(true);
+                }
+            };
+            const cleanup = () => {
+                if (timeoutId) clearTimeout(timeoutId);
+                if (this.eventEmitter) this.eventEmitter.removeListener('serial-data', onData);
+            };
+            if (!this.eventEmitter) {
+                reject(new Error('EventEmitter not initialized'));
+                return;
+            }
+            this.eventEmitter.on('serial-data', onData);
+            timeoutId = setTimeout(() => {
+                cleanup();
+                reject(new Error('No matching serial response within timeout'));
+            }, timeoutMs);
+        });
     }
 
     /**
@@ -269,6 +337,30 @@ class ESP32SerialManager {
             return 'high';
         }
         
+        // HIGH PRIORITY: Keypress-driven animation commands (immediate visual feedback)
+        if (command.startsWith('PAW_FRAME:') ||
+            command === 'PAW_IDLE' ||
+            command === 'KEYPRESS_EFFECTS_ON' ||
+            command === 'KEYPRESS_EFFECTS_OFF' ||
+            command === 'KEYPRESS_HAPPY_ON' ||
+            command === 'KEYPRESS_HAPPY_OFF') {
+            return 'high';
+        }
+        
+        // Treat upload protocol commands as HIGH to avoid low-queue throttling
+        if (command.startsWith('SKIN_UPLOAD_START:') ||
+            command.startsWith('SKIN_FILE_START:') ||
+            command.startsWith('SFD:') ||
+            command.startsWith('SKIN_FILE_END:') ||
+            command.startsWith('SKIN_UPLOAD_COMPLETE:') ||
+            command.startsWith('UPLOAD_START:') ||
+            command.startsWith('FILE_START:') ||
+            command.startsWith('CHUNK:') ||
+            command.startsWith('FILE_END:') ||
+            command.startsWith('UPLOAD_END:')) {
+            return 'high';
+        }
+
         // LOW PRIORITY: Stats and settings (can be delayed)
         return 'low';
     }
@@ -291,9 +383,15 @@ class ESP32SerialManager {
                 const timeSinceLastHigh = now - this.lastHighPriorityTime;
                 if (timeSinceLastHigh >= this.highPriorityInterval) {
                     const { command, resolve, reject } = this.highPriorityQueue.shift();
-                    await this.sendCommandNow(command, 'HIGH');
-                    this.lastHighPriorityTime = Date.now();
-                    resolve();
+                    try {
+                        await this.sendCommandNow(command, 'HIGH');
+                        this.lastHighPriorityTime = Date.now();
+                        resolve && resolve();
+                    } catch (error) {
+                        console.error('Failed high priority command:', error);
+                        this.lastHighPriorityTime = Date.now();
+                        reject && reject(error);
+                    }
                 }
             }
 
@@ -302,9 +400,15 @@ class ESP32SerialManager {
                 const timeSinceLastLow = now - this.lastLowPriorityTime;
                 if (timeSinceLastLow >= this.lowPriorityInterval) {
                     const { command, resolve, reject } = this.lowPriorityQueue.shift();
-                    await this.sendCommandNow(command, 'LOW');
-                    this.lastLowPriorityTime = Date.now();
-                    resolve();
+                    try {
+                        await this.sendCommandNow(command, 'LOW');
+                        this.lastLowPriorityTime = Date.now();
+                        resolve && resolve();
+                    } catch (error) {
+                        console.error('Failed low priority command:', error);
+                        this.lastLowPriorityTime = Date.now();
+                        reject && reject(error);
+                    }
                 }
             }
 
@@ -516,13 +620,7 @@ class ESP32SerialManager {
         try {
             console.log('Sending display settings to ESP32:', settings);
             
-            // Send individual display setting commands using Arduino expected format
-            await this.sendCommand(`DISPLAY_CPU:${settings.showCpu ? 'ON' : 'OFF'}`);
-            await this.sleep(50);
-            
-            await this.sendCommand(`DISPLAY_RAM:${settings.showRam ? 'ON' : 'OFF'}`);
-            await this.sleep(50);
-            
+            // Only send commands that the firmware currently supports.
             await this.sendCommand(`DISPLAY_WPM:${settings.showWpm ? 'ON' : 'OFF'}`);
             await this.sleep(50);
             

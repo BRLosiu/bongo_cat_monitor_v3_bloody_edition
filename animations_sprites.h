@@ -64,6 +64,7 @@ typedef enum {
     LAYER_FACE,
     LAYER_TABLE, 
     LAYER_PAWS,
+    LAYER_ATTIRE,
     LAYER_EFFECTS,
     NUM_LAYERS
 } sprite_layer_t;

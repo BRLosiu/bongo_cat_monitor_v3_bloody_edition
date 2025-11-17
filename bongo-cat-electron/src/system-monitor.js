@@ -47,11 +47,13 @@ class SystemMonitor {
         this.maxCpuSamples = 2; // Keep last 2 samples for minimal smoothing (reduced from 5)
         
         // LHM (LibreHardwareMonitor) Integration with performance optimizations
+        this.lhmNamespaces = ['root\\LibreHardwareMonitor', 'root\\OpenHardwareMonitor'];
+        this.lhmNamespaceIndex = 0;
+        this.cachedLhmNamespace = null;
         this.lhmConfig = {
             enabled: this.platform === 'win32', // Only enable on Windows
-            wmiNamespace: 'root/LibreHardwareMonitor',
             queryTimeoutMs: 2000, // Increased timeout for stability
-            debugMode: true,  // ENABLE DEBUG to diagnose sensor issues
+            debugMode: this.platform === 'win32',  // Enable debug logs only on Windows
             cacheTimeMs: 5000, // Cache LHM data for 5 seconds to reduce PowerShell overhead
             maxConsecutiveFailures: 3 // Disable LHM faster on failures
         };
@@ -171,16 +173,25 @@ class SystemMonitor {
             }
             // Use LHM-enhanced collection for more accurate temperature and GPU data
             let stats;
-            try {
-                stats = await this.collectLhmEnhancedStats();
-            } catch (lhmError) {
-                console.warn('LHM stats failed, falling back to legacy collection:', lhmError.message);
-                // Fallback to original system-information based collection
+            if (this.lhmConfig.enabled) {
                 try {
-                stats = await this.getCoreStatsOptimized();
+                    stats = await this.collectLhmEnhancedStats();
+                } catch (lhmError) {
+                    console.warn('LHM stats failed, falling back to legacy collection:', lhmError.message);
+                    // Fallback to original system-information based collection
+                    try {
+                        stats = await this.getCoreStatsOptimized();
+                    } catch (coreError) {
+                        console.warn('Core stats failed, using minimal stats:', coreError.message);
+                        stats = await this.getMinimalStatsNative();
+                    }
+                }
+            } else {
+                try {
+                    stats = await this.getCoreStatsOptimized();
                 } catch (coreError) {
-                console.warn('Core stats failed, using minimal stats:', coreError.message);
-                stats = await this.getMinimalStatsNative();
+                    console.warn('Core stats failed on non-Windows platform:', coreError.message);
+                    stats = await this.getMinimalStatsNative();
                 }
             }
             
@@ -190,6 +201,10 @@ class SystemMonitor {
             // Performance monitoring
             if (totalTime > 500) {
                 console.warn(`🐌 Slow stats collection: ${totalTime}ms`);
+            }
+
+            if (this.platform !== 'win32') {
+                stats.limitations = ['mac-basic-stats'];
             }
             
             return {
@@ -390,10 +405,12 @@ class SystemMonitor {
             let gpuTemperature = null;
             
             // LHM Integration Note: Legacy GPU usage detection removed, LHM handles GPU monitoring
-            console.log('🎮 DEBUG: GPU controller info (legacy detection disabled):', { 
-                vendor: controller.vendor, 
-                model: controller.model
-            });
+            if (this.lhmConfig.enabled && this.lhmConfig.debugMode) {
+                console.log('🎮 DEBUG: GPU controller info (legacy detection disabled):', { 
+                    vendor: controller.vendor, 
+                    model: controller.model
+                });
+            }
             gpuUsage = 0; // Will be populated by LHM integration
             
             // Get GPU temperature from any available source
@@ -410,13 +427,15 @@ class SystemMonitor {
 
             // Get CPU temperature from systeminformation (legacy fallback - LHM handles temps)
             let finalCpuTemp = cpuTemp.main ? Math.round(cpuTemp.main * 10) / 10 : null;
-            console.log('🌡️ DEBUG: CPU temp from si.cpuTemperature() (LHM will override):', finalCpuTemp);
+            if (this.lhmConfig.enabled && this.lhmConfig.debugMode) {
+                console.log('🌡️ DEBUG: CPU temp from si.cpuTemperature() (LHM will override):', finalCpuTemp);
+            }
 
             return {
                 cpu: {
                     usage: Math.round(smoothedCpu * 10) / 10,
                     cores: currentLoad.cpus ? currentLoad.cpus.length : os.cpus().length,
-                    temperature: finalCpuTemp
+                    temperature: this.platform === 'win32' ? finalCpuTemp : null
                 },
                 memory: {
                     usage: Math.round(memoryUsage * 10) / 10,
@@ -427,8 +446,8 @@ class SystemMonitor {
                     vendor: controller.vendor || 'Unknown',
                     model: controller.model || 'Unknown',
                     vram: controller.vram || 0,
-                    usage: Math.round(gpuUsage * 10) / 10, // GPU utilization percentage
-                    temperature: gpuTemperature ? Math.round(gpuTemperature * 10) / 10 : null
+                    usage: this.platform === 'win32' ? Math.round(gpuUsage * 10) / 10 : null,
+                    temperature: this.platform === 'win32' && gpuTemperature ? Math.round(gpuTemperature * 10) / 10 : null
                 },
                 system: {
                     uptime: Math.round(os.uptime() / 3600 * 10) / 10,
@@ -621,27 +640,72 @@ class SystemMonitor {
      */
     async readLhmSensors() {
         return new Promise((resolve, reject) => {
-            if (!this.lhmConfig.enabled) {
-                reject(new Error('LHM not enabled on this platform'));
-                return;
-            }
+            this.attemptLhmSensorQuery()
+                .then(resolve)
+                .catch(reject);
+        });
+    }
 
-            // Use cached data if available and fresh (but not if it's null/empty)
-            if (this.cachedLhmData && !this.shouldUpdateLhmCache() && this.cachedLhmData.length > 0) {
-                console.log('🔧 DEBUG: Using cached LHM data with', this.cachedLhmData.length, 'sensors');
+    getActiveLhmNamespace() {
+        return this.lhmNamespaces[this.lhmNamespaceIndex] || this.lhmNamespaces[0];
+    }
+
+    setActiveLhmNamespace(namespace) {
+        const idx = this.lhmNamespaces.indexOf(namespace);
+        if (idx >= 0) {
+            this.lhmNamespaceIndex = idx;
+        }
+    }
+
+    async attemptLhmSensorQuery() {
+        if (!this.lhmConfig.enabled) {
+            throw new Error('LHM not enabled on this platform');
+        }
+
+        if (this.lhmState.consecutiveFailures >= this.lhmConfig.maxConsecutiveFailures) {
+            throw new Error('LHM disabled due to consecutive failures');
+        }
+
+        const namespaces = this.lhmNamespaces;
+        const startIndex = this.lhmNamespaceIndex;
+        let lastError = null;
+
+        for (let attempt = 0; attempt < namespaces.length; attempt++) {
+            const namespace = namespaces[(startIndex + attempt) % namespaces.length];
+            try {
+                const sensors = await this.queryLhmNamespace(namespace);
+                if (Array.isArray(sensors) && sensors.length > 0) {
+                    this.setActiveLhmNamespace(namespace);
+                    return sensors;
+                }
+                lastError = new Error(`No sensors received from ${namespace}`);
+            } catch (error) {
+                lastError = error;
+                if (this.lhmConfig.debugMode) {
+                    console.warn(`🔧 DEBUG: LHM query failed for ${namespace}:`, error.message);
+                }
+            }
+        }
+
+        this.lhmState.consecutiveFailures++;
+        throw lastError || new Error('LHM sensors unavailable');
+    }
+
+    queryLhmNamespace(namespace) {
+        return new Promise((resolve, reject) => {
+            // Use cached data only if it matches namespace and is fresh
+            if (this.cachedLhmData && this.cachedLhmNamespace === namespace &&
+                !this.shouldUpdateLhmCache() && this.cachedLhmData.length > 0) {
+                if (this.lhmConfig.debugMode) {
+                    console.log('🔧 DEBUG: Using cached LHM data with', this.cachedLhmData.length, 'sensors from', namespace);
+                }
                 resolve(this.cachedLhmData);
-                return;
-            }
-
-            // Check if we should skip due to too many failures
-            if (this.lhmState.consecutiveFailures >= this.lhmConfig.maxConsecutiveFailures) {
-                reject(new Error('LHM disabled due to consecutive failures'));
                 return;
             }
 
             const psScript = `
                 try {
-                    Get-CimInstance -Namespace ${this.lhmConfig.wmiNamespace} -ClassName Sensor -ErrorAction Stop | 
+                    Get-CimInstance -Namespace ${namespace} -ClassName Sensor -ErrorAction Stop | 
                     Select-Object Name, SensorType, Hardware, Value | 
                     ConvertTo-Json -Compress
                 } catch {
@@ -654,48 +718,49 @@ class SystemMonitor {
                 timeout: this.lhmConfig.queryTimeoutMs
             }, (error, stdout, stderr) => {
                 if (error) {
-                    // Log LHM failures for debugging
-                    this.lhmState.consecutiveFailures++;
-                    console.error(`🔧 DEBUG: LHM PowerShell error (failure ${this.lhmState.consecutiveFailures}):`, error.message);
-                    if (this.lhmState.consecutiveFailures <= 1) {
-                        console.error('🔧 DEBUG: This usually means LibreHardwareMonitor is not installed or running');
-                    }
                     reject(error);
                     return;
                 }
 
                 if (stderr && stderr.includes('LHM_ERROR')) {
-                    reject(new Error('LHM WMI namespace not available'));
+                    reject(new Error(`LHM WMI namespace not available: ${namespace}`));
                     return;
                 }
 
                 try {
-                    const sensors = JSON.parse(stdout);
-                    // Robust array handling: ensure we have an array of objects, not primitives
-                    const sensorArray = Array.isArray(sensors) ? sensors : 
-                                       (sensors && typeof sensors === 'object') ? [sensors] : [];
-                    
-                                    // Sensors received - minimal logging
-                if (this.lhmConfig.debugMode && sensorArray.length === 0) {
-                    console.log('⚠️ No LHM sensors received');
-                }
-                    
+                    let sanitized = stdout;
+                    if (typeof sanitized === 'string') {
+                        // Replace non-JSON numeric tokens produced by PowerShell (NaN/Infinity)
+                        sanitized = sanitized
+                            .replace(/:NaN/gi, ':null')
+                            .replace(/:Infinity/gi, ':null')
+                            .replace(/:-Infinity/gi, ':null');
+                    }
+
+                    const sensors = JSON.parse(sanitized);
+                    const sensorArray = Array.isArray(sensors)
+                        ? sensors
+                        : (sensors && typeof sensors === 'object') ? [sensors] : [];
+
+                    if (this.lhmConfig.debugMode && sensorArray.length === 0) {
+                        console.log(`⚠️ No LHM sensors received from ${namespace}`);
+                    }
+
                     this.lhmState.lastSensorData = sensorArray;
                     this.lhmState.lastSuccessfulQuery = Date.now();
                     this.lhmState.consecutiveFailures = 0;
-                    this.lhmState.isAvailable = true;
-                    
-                    // Cache the data to reduce PowerShell overhead (only if not empty)
+                    this.lhmState.isAvailable = sensorArray.length > 0;
+
                     if (sensorArray.length > 0) {
                         this.cachedLhmData = sensorArray;
+                        this.cachedLhmNamespace = namespace;
                         this.lastLhmUpdate = Date.now();
-                        console.log(`🔧 DEBUG: LHM cached ${sensorArray.length} sensors successfully`);
-                    } else {
-                        console.warn('🔧 DEBUG: LHM returned empty sensor array - not caching');
+                        if (this.lhmConfig.debugMode) {
+                            console.log(`🔧 DEBUG: LHM cached ${sensorArray.length} sensors from ${namespace}`);
+                        }
                     }
-                    
+
                     resolve(sensorArray);
-                    
                 } catch (parseError) {
                     if (this.lhmConfig.debugMode) {
                         console.error('🔍 LHM JSON parse error:', parseError.message);
@@ -736,16 +801,37 @@ class SystemMonitor {
                 console.log('🔧 DEBUG: No CPU load sensor found in LHM data');
             }
 
+            const isValidTemperature = (value) => {
+                return typeof value === 'number' &&
+                    Number.isFinite(value) &&
+                    value > 0 &&
+                    value < 200;
+            };
+
             // CPU Temperature - find highest priority available CPU temp sensor
             for (const priorityName of this.lhmSensorPriority.cpuTemp) {
                 const tempSensor = sensors.find(sensor => 
                     sensor.SensorType === 'Temperature' && 
                     sensor.Name && sensor.Name.includes(priorityName)
                 );
-                if (tempSensor && tempSensor.Value !== null) {
+                if (tempSensor && isValidTemperature(tempSensor.Value)) {
                     stats.cpu.temperature = Math.round(tempSensor.Value);
                     console.log(`🔧 DEBUG: Found CPU temp sensor "${tempSensor.Name}": ${tempSensor.Value}°C`);
                     break; // Use highest priority found
+                }
+            }
+
+            // Fallback: any temperature sensor that looks CPU-related
+            if (stats.cpu.temperature === null) {
+                const fallbackCpuTemp = sensors.find(sensor =>
+                    sensor.SensorType === 'Temperature' &&
+                    sensor.Name &&
+                    !/gpu/i.test(sensor.Name) &&
+                    isValidTemperature(sensor.Value)
+                );
+                if (fallbackCpuTemp) {
+                    stats.cpu.temperature = Math.round(fallbackCpuTemp.Value);
+                    console.log(`🔧 DEBUG: Fallback CPU temp sensor "${fallbackCpuTemp.Name}": ${fallbackCpuTemp.Value}°C`);
                 }
             }
 

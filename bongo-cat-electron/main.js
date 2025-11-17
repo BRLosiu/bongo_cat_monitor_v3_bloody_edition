@@ -4,6 +4,8 @@ const { EventEmitter } = require('events');
 const { spawn, execFile } = require('child_process');
 const fs = require('fs');
 
+const isWindows = process.platform === 'win32';
+
 // EVENT CONSTANTS - Fix potential event name mismatches
 const EVT_ENHANCED_STATS = 'enhanced-stats';
 const EVT_SYSTEM_STATS = 'system-stats';
@@ -13,7 +15,7 @@ const SettingsManager = require('./src/settings');
 const ESP32SerialManager = require('./src/serial');
 const SystemMonitor = require('./src/system-monitor');
 const KeyboardMonitor = require('./src/keyboard-monitor');
-const SkinManager = require('./src/skin-manager');
+// SkinManager removed in stock-only mode
 
 const isDev = process.argv.includes('--dev');
 
@@ -28,22 +30,33 @@ let settingsManager;
 let esp32SerialManager;
 let systemMonitor;
 let keyboardMonitor;
-let skinManager;
+// skinManager removed in stock-only mode
 
 // Global stats configuration (LHM integration - removing storage/network)
-let currentStatsConfig = ['cpu', 'cpu_temp', 'memory', 'gpu', 'gpu_temp']; // LHM-optimized configuration
+let currentStatsConfig = isWindows ? ['cpu', 'cpu_temp', 'memory', 'gpu', 'gpu_temp'] : ['cpu', 'memory'];
+
+let lastKeyboardPermissionStatus = {
+  state: 'unknown',
+  reason: null,
+  error: null,
+  platform: process.platform
+};
+let lastWpmSent = -1;
+let lastWpmSentTime = 0;
 
 // LHM (LibreHardwareMonitor) Configuration
+const LHM_NAMESPACES = ['root\\LibreHardwareMonitor', 'root\\OpenHardwareMonitor'];
 const LHM_CONFIG = {
-  enabled: true,                        // Feature flag to enable/disable LHM
-  bundledExePath: null,                 // Will be set to bundled LHM exe path
-  autoStart: true,                      // Auto-start LHM if not running
-  terminateOnQuit: false,               // Leave LHM running on app quit (default)
-  wmiNamespace: 'root/LibreHardwareMonitor',
-  healthCheckTimeoutMs: 3000,           // Timeout for WMI health check
-  startupTimeoutMs: 5000,               // Timeout for LHM startup
-  debugMode: false                      // Reduced debug output for better performance
+  enabled: isWindows,                  // Feature flag to enable/disable LHM
+  bundledExePath: null,                // Will be set to bundled LHM exe path
+  autoStart: true,                     // Auto-start LHM if not running
+  terminateOnQuit: false,              // Leave LHM running on app quit (default)
+  wmiNamespaces: LHM_NAMESPACES,
+  healthCheckTimeoutMs: 3000,          // Timeout for WMI health check
+  startupTimeoutMs: 5000,              // Timeout for LHM startup
+  debugMode: false                     // Reduced debug output for better performance
 };
+let activeLhmNamespace = LHM_CONFIG.wmiNamespaces[0];
 
 // LHM Process State
 let lhmProcessManager = {
@@ -57,19 +70,59 @@ let lhmProcessManager = {
 
 // Monitoring state
 let monitoringActive = false;
+// Global upload state to throttle other traffic during transfers
+let uploadActive = false;
 
 // Development mode indicator
 if (isDev) {
   console.log('Running in development mode');
 }
 
+// Skin tier configuration
+const SKIN_TIERS = {
+  1: ['stock', 'demon'],
+  2: ['stock', 'demon', 'siamese'],
+  3: ['stock', 'demon', 'siamese', 'cyber']
+};
+
+const SKIN_PASSWORDS = {
+  ch0nky: 2,
+  gig4cat: 3
+};
+
+function clampTier(tier) {
+  if (typeof tier !== 'number' || Number.isNaN(tier)) return 1;
+  if (tier < 1) return 1;
+  if (tier > 3) return 3;
+  return Math.floor(tier);
+}
+
+function getAllowedSkinsForTier(tier) {
+  const clamped = clampTier(tier);
+  return SKIN_TIERS[clamped] || SKIN_TIERS[1];
+}
+
+function normalizeSkinName(skin) {
+  return (skin || '').toString().trim().toLowerCase();
+}
+
+function sanitizeSkinForCurrentTier(requestedSkin) {
+  const normalized = normalizeSkinName(requestedSkin);
+  const tier = settingsManager?.getSkinTier?.() || 1;
+  const allowed = getAllowedSkinsForTier(tier);
+  if (!normalized || normalized === 'stock' || normalized === 'off') {
+    return 'stock';
+  }
+  return allowed.includes(normalized) ? normalized : null;
+}
+
 function createWindow() {
   // Create the browser window
   mainWindow = new BrowserWindow({
-    width: 400,
-    height: 600,
-    minWidth: 350,
-    minHeight: 500,
+    width: 1120,
+    height: 760,
+    minWidth: 960,
+    minHeight: 640,
     webPreferences: {
       nodeIntegration: false, // Security: disable node integration
       contextIsolation: true, // Security: enable context isolation
@@ -86,6 +139,11 @@ function createWindow() {
 
   // Show window when ready to prevent visual flash
   mainWindow.once('ready-to-show', () => {
+    if (process.platform === 'win32') {
+      mainWindow.maximize();
+    } else {
+      mainWindow.center();
+    }
     mainWindow.show();
     
     // Open DevTools in development
@@ -175,7 +233,9 @@ function initializeModules() {
     esp32SerialManager = new ESP32SerialManager(eventEmitter);
     systemMonitor = new SystemMonitor(eventEmitter);
     keyboardMonitor = new KeyboardMonitor(eventEmitter);
-    skinManager = new SkinManager(eventEmitter);
+    if (keyboardMonitor?.getPermissionStatus) {
+      lastKeyboardPermissionStatus = keyboardMonitor.getPermissionStatus();
+    }
     
     // Set up event forwarding to renderer
     setupEventForwarding();
@@ -188,9 +248,38 @@ function initializeModules() {
 
 // Setup event forwarding from modules to renderer
 function setupEventForwarding() {
-  eventEmitter.on('connection-change', (data) => {
+  eventEmitter.on('connection-change', async (data) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('connection-change', data);
+    }
+
+    // On connect, apply saved appearance (skin + element)
+    try {
+      const isConnected = data && (data.connected === true || esp32SerialManager?.getConnectionStatus()?.isConnected);
+      if (isConnected && settingsManager) {
+        const appearance = settingsManager.get('appearance', { skin: 'stock', element: '', rememberOnStartup: true });
+        if (appearance.rememberOnStartup) {
+          const allowedSkin = sanitizeSkinForCurrentTier(appearance.skin) || 'stock';
+          if (allowedSkin === 'stock' || allowedSkin === 'off') {
+            await esp32SerialManager?.sendCommand('SKIN:STOCK', 'high');
+          } else {
+            if (allowedSkin !== normalizeSkinName(appearance.skin)) {
+              console.warn(`Requested skin '${appearance.skin}' not allowed for current tier. Falling back to '${allowedSkin}'.`);
+            }
+            await esp32SerialManager?.sendCommand(`SKIN:${allowedSkin}`, 'high');
+          }
+          const elementName = (appearance.element || '').trim();
+          const normalizedElement = elementName.toLowerCase();
+          if (normalizedElement) {
+            await esp32SerialManager?.sendCommand(`ELEMENT:${normalizedElement}`, 'high');
+          } else {
+            // Ensure overlay is cleared if empty element
+            await esp32SerialManager?.sendCommand('ELEMENT:OFF', 'high');
+          }
+        }
+      }
+    } catch (e) {
+      console.error('Failed to auto-apply appearance on connect:', e);
     }
   });
   
@@ -240,10 +329,25 @@ function setupEventForwarding() {
     
     // Cache typing stats for combined sending
     lastTypingStats = stats;
+
+    if (esp32SerialManager && esp32SerialManager.getConnectionStatus().isConnected) {
+      const now = Date.now();
+      const wpmRounded = Math.max(0, Math.round(stats?.wpm || 0));
+      const shouldSend =
+        !Number.isNaN(wpmRounded) &&
+        (wpmRounded !== lastWpmSent || (now - lastWpmSentTime) > 1000);
+
+      if (shouldSend) {
+        esp32SerialManager.sendCommand(`WPM:${wpmRounded}`);
+        lastWpmSent = wpmRounded;
+        lastWpmSentTime = now;
+      }
+    }
   });
 
   // CONTINUOUS TYPING EFFECTS: Handle 5-second threshold for click effects
   eventEmitter.on('typing-effects', (effectData) => {
+    if (uploadActive) return;
     if (esp32SerialManager && esp32SerialManager.getConnectionStatus().isConnected) {
       if (effectData.action === 'enable') {
         // Use new keypress-compatible command for effects
@@ -261,6 +365,7 @@ function setupEventForwarding() {
 
   // CONTINUOUS TYPING HAPPY FACE: Handle 10-second threshold for happy face
   eventEmitter.on('typing-happy-face', (happyData) => {
+    if (uploadActive) return;
     if (esp32SerialManager && esp32SerialManager.getConnectionStatus().isConnected) {
       if (happyData.action === 'enable') {
         // Use new keypress-compatible command for happy face + effects
@@ -278,8 +383,16 @@ function setupEventForwarding() {
 
   // KEYPRESS-DRIVEN ANIMATION: Listen for animation frame events
   eventEmitter.on('animation-frame', (frameData) => {
+    if (uploadActive) return;
     if (esp32SerialManager && esp32SerialManager.getConnectionStatus().isConnected) {
       sendAnimationFrame(frameData, frameData.isIdle || false);
+    }
+  });
+  
+  eventEmitter.on('keyboard-permission-required', (status) => {
+    lastKeyboardPermissionStatus = { ...status };
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('keyboard-permission-required', status);
     }
   });
   
@@ -346,10 +459,11 @@ function setupEventForwarding() {
         return value;
       });
       
-      // Send data
-      const dataString = values.join(',');
-
-      esp32SerialManager.sendCommand(`STATS_DATA:${dataString}`);
+      // Send data only if no upload is active
+      if (!uploadActive) {
+        const dataString = values.join(',');
+        esp32SerialManager.sendCommand(`STATS_DATA:${dataString}`);
+      }
       
     } catch (error) {
       console.error('❌ Failed to send enhanced stats to ESP32:', error);
@@ -466,39 +580,47 @@ function setupEventForwarding() {
  * Check if LHM is available via WMI namespace
  */
 async function checkLHMAvailability() {
-  return new Promise((resolve) => {
-    // More robust check: both process AND WMI data
-    const psScript = `
-      try {
-        # Check if LHM process is running
-        $process = Get-Process -Name "LibreHardwareMonitor" -ErrorAction Stop
-        
-        # Check if WMI data is available
-        $sensors = Get-WmiObject -Namespace "${LHM_CONFIG.wmiNamespace}" -Class Sensor -ErrorAction Stop | Select-Object -First 1
-        
-        if ($sensors) {
-          Write-Output "available"
-        } else {
+  for (const namespace of LHM_CONFIG.wmiNamespaces) {
+    const available = await new Promise((resolve) => {
+      const psScript = `
+        try {
+          # Check if LHM process is running
+          $process = Get-Process -Name "LibreHardwareMonitor" -ErrorAction Stop
+          
+          # Check if WMI data is available
+          $sensors = Get-WmiObject -Namespace "${namespace}" -Class Sensor -ErrorAction Stop | Select-Object -First 1
+          
+          if ($sensors) {
+            Write-Output "available"
+          } else {
+            Write-Output "unavailable"
+          }
+        } catch {
           Write-Output "unavailable"
         }
-      } catch {
-        Write-Output "unavailable"
-      }
-    `;
-    
-    execFile('powershell', ['-NoProfile', '-Command', psScript], {
-      windowsHide: true,
-      timeout: LHM_CONFIG.healthCheckTimeoutMs
-    }, (error, stdout, stderr) => {
-      const isAvailable = stdout && stdout.trim() === 'available';
-      if (LHM_CONFIG.debugMode) {
-        console.log('🔍 LHM availability check:', isAvailable ? 'AVAILABLE' : 'UNAVAILABLE');
-        console.log('🔍 LHM check stdout:', stdout?.trim() || '[empty]');
-        if (error) console.log('🔍 LHM check error:', error.message);
-      }
-      resolve(isAvailable);
+      `;
+      
+      execFile('powershell', ['-NoProfile', '-Command', psScript], {
+        windowsHide: true,
+        timeout: LHM_CONFIG.healthCheckTimeoutMs
+      }, (error, stdout, stderr) => {
+        const isAvailable = stdout && stdout.trim() === 'available';
+        if (LHM_CONFIG.debugMode) {
+          console.log(`🔍 LHM availability check for ${namespace}:`, isAvailable ? 'AVAILABLE' : 'UNAVAILABLE');
+          console.log('🔍 LHM check stdout:', stdout?.trim() || '[empty]');
+          if (error) console.log('🔍 LHM check error:', error.message);
+        }
+        resolve(isAvailable);
+      });
     });
-  });
+
+    if (available) {
+      activeLhmNamespace = namespace;
+      return true;
+    }
+  }
+
+  return false;
 }
 
 /**
@@ -515,9 +637,9 @@ async function startLHMIfNeeded() {
       return true;
     }
     
-    // Determine bundled LHM path - force development path since we put LHM in build/
-    const resourcesPath = path.join(__dirname, 'build');
-    const lhmPath = path.join(resourcesPath, 'LibreHardwareMonitor', 'LibreHardwareMonitor.exe');
+    // Determine bundled LHM path (packaged uses resourcesPath, dev uses build/)
+    const base = app.isPackaged ? process.resourcesPath : path.join(__dirname, 'build');
+    const lhmPath = path.join(base, 'LibreHardwareMonitor', 'LibreHardwareMonitor.exe');
     
     if (LHM_CONFIG.debugMode) {
       console.log('🔍 LHM path resolution:', { resourcesPath, lhmPath, isDev: !process.resourcesPath });
@@ -628,6 +750,24 @@ async function initializeLHM() {
 
 // App event handlers
 app.whenReady().then(async () => {
+  // Elevate entire app on Windows for reliable sensors
+  if (process.platform === 'win32') {
+    try {
+      const isAdmin = await new Promise((resolve) => {
+        execFile('powershell', ['-NoProfile','-Command', '([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)'], { windowsHide: true }, (e, stdout) => {
+          resolve(((stdout || '').toString().trim().toLowerCase()) === 'true');
+        });
+      });
+      if (!isAdmin) {
+        const args = process.argv.slice(1).join(' ');
+        const exe = process.execPath;
+        execFile('powershell', ['-NoProfile','-Command', `Start-Process -Verb RunAs -FilePath '${exe.replace(/'/g, "''")}' -ArgumentList '${args.replace(/'/g, "''")}'`], { windowsHide: true });
+        return app.quit();
+      }
+    } catch (e) {
+      console.error('Elevation check failed:', e);
+    }
+  }
   // Initialize LHM before other modules if enabled
   if (LHM_CONFIG.enabled && process.platform === 'win32') {
     await initializeLHM();
@@ -820,6 +960,30 @@ ipcMain.handle('stop-monitoring', async () => {
   }
 });
 
+ipcMain.handle('sync-time-now', async (_event, timeString) => {
+  try {
+    if (!esp32SerialManager) {
+      throw new Error('Serial manager not initialized');
+    }
+
+    const { isConnected } = esp32SerialManager.getConnectionStatus();
+    if (!isConnected) {
+      return { success: false, error: 'ESP32 not connected' };
+    }
+
+    if (typeof timeString === 'string' && timeString.length === 5 && timeString.includes(':')) {
+      await esp32SerialManager.sendCommand(`TIME:${timeString}`);
+    } else {
+      await esp32SerialManager.sendTimeUpdate();
+    }
+
+    return { success: true };
+  } catch (error) {
+    console.error('Sync time error:', error);
+    return { success: false, error: error.message };
+  }
+});
+
 // Keyboard Monitoring Handlers
 ipcMain.handle('start-keyboard-monitoring', async () => {
   try {
@@ -856,6 +1020,22 @@ ipcMain.handle('get-typing-stats', async () => {
     return stats;
   } catch (error) {
     console.error('Get typing stats error:', error);
+    throw error;
+  }
+});
+
+ipcMain.handle('get-keyboard-permission-status', async () => {
+  return lastKeyboardPermissionStatus;
+});
+
+ipcMain.handle('retry-keyboard-monitoring', async () => {
+  try {
+    if (!keyboardMonitor || typeof keyboardMonitor.retryMonitoring !== 'function') {
+      throw new Error('Keyboard monitor not initialized');
+    }
+    return await keyboardMonitor.retryMonitoring();
+  } catch (error) {
+    console.error('Retry keyboard monitoring error:', error);
     throw error;
   }
 });
@@ -969,11 +1149,133 @@ ipcMain.handle('reset-settings', async () => {
   }
 });
 
+// Appearance (attire) IPC handlers
+ipcMain.handle('apply-appearance', async (event, appearance) => {
+  try {
+    if (!esp32SerialManager) throw new Error('Serial manager not initialized');
+    const conn = esp32SerialManager.getConnectionStatus();
+    if (!conn || !conn.isConnected) return { success: false, error: 'ESP32 not connected' };
+
+    const requestedSkin = appearance?.skin || 'stock';
+    const allowedSkin = sanitizeSkinForCurrentTier(requestedSkin);
+    if (allowedSkin === null) {
+      return { success: false, error: 'Skin locked for your tier' };
+    }
+    const element = (appearance?.element || '').trim().toLowerCase();
+
+    if (allowedSkin === 'stock' || allowedSkin === 'off') {
+      await esp32SerialManager.sendCommand('SKIN:STOCK', 'high');
+    } else {
+      await esp32SerialManager.sendCommand(`SKIN:${allowedSkin}`, 'high');
+    }
+
+    if (!element) {
+      await esp32SerialManager.sendCommand('ELEMENT:OFF', 'high');
+    } else {
+      await esp32SerialManager.sendCommand(`ELEMENT:${element}`, 'high');
+    }
+    return { success: true };
+  } catch (error) {
+    console.error('apply-appearance error:', error);
+    return { success: false, error: error.message };
+  }
+});
+
+ipcMain.handle('save-appearance', async (event, appearance) => {
+  try {
+    if (!settingsManager) throw new Error('Settings manager not initialized');
+    const requestedSkin = appearance?.skin || 'stock';
+    const allowedSkin = sanitizeSkinForCurrentTier(requestedSkin) || 'stock';
+    const element = (appearance?.element || '').trim().toLowerCase();
+    settingsManager.set('appearance', {
+      skin: allowedSkin,
+      element,
+      rememberOnStartup: appearance?.rememberOnStartup !== false
+    });
+    return {
+      success: true,
+      skin: allowedSkin,
+      downgraded: normalizeSkinName(requestedSkin) !== allowedSkin
+    };
+  } catch (error) {
+    console.error('save-appearance error:', error);
+    return { success: false, error: error.message };
+  }
+});
+
+ipcMain.handle('get-appearance', async () => {
+  try {
+    if (!settingsManager) throw new Error('Settings manager not initialized');
+    return settingsManager.get('appearance', { skin: 'stock', element: '', rememberOnStartup: true });
+  } catch (error) {
+    console.error('get-appearance error:', error);
+    return { skin: 'stock', element: '', rememberOnStartup: true };
+  }
+});
+
+ipcMain.handle('get-skin-access', async () => {
+  try {
+    if (!settingsManager) throw new Error('Settings manager not initialized');
+    const tier = settingsManager.getSkinTier();
+    return {
+      success: true,
+      tier,
+      allowedSkins: getAllowedSkinsForTier(tier),
+      maxTier: 3
+    };
+  } catch (error) {
+    console.error('get-skin-access error:', error);
+    return {
+      success: false,
+      tier: 1,
+      allowedSkins: getAllowedSkinsForTier(1),
+      maxTier: 3,
+      error: error.message
+    };
+  }
+});
+
+ipcMain.handle('unlock-skin-tier', async (event, password) => {
+  try {
+    if (!settingsManager) throw new Error('Settings manager not initialized');
+    const normalized = (password || '').toString().trim().toLowerCase();
+    const desiredTier = SKIN_PASSWORDS[normalized];
+    if (!desiredTier) {
+      return { success: false, error: 'Invalid password' };
+    }
+    const currentTier = settingsManager.getSkinTier();
+    if (desiredTier > currentTier) {
+      settingsManager.setSkinTier(desiredTier);
+    }
+    const newTier = settingsManager.getSkinTier();
+    return {
+      success: true,
+      tier: newTier,
+      allowedSkins: getAllowedSkinsForTier(newTier),
+      maxTier: 3,
+      upgraded: newTier > currentTier
+    };
+  } catch (error) {
+    console.error('unlock-skin-tier error:', error);
+    return { success: false, error: error.message };
+  }
+});
+
 // Enhanced Settings Handler for Dynamic Stats
 ipcMain.handle('apply-enhanced-settings', async (event, settings) => {
   try {
     console.log('🎛️ Applying enhanced settings received');
     
+    const brightness =
+      typeof settings?.brightness === 'number'
+        ? Math.min(100, Math.max(0, Math.round(settings.brightness)))
+        : null;
+    const autoDimTimeout =
+      typeof settings?.autoDimTimeout === 'number'
+        ? Math.min(240, Math.max(0, Math.round(settings.autoDimTimeout)))
+        : null;
+    const persistSettings = settings?.persist === true;
+
     // Update stats configuration
     if (settings.selectedStats && Array.isArray(settings.selectedStats)) {
       const oldConfig = [...currentStatsConfig];
@@ -1017,6 +1319,26 @@ ipcMain.handle('apply-enhanced-settings', async (event, settings) => {
       if (settings.sleepTimeout !== undefined) {
         await esp32SerialManager.sendCommand(`SLEEP_TIMEOUT:${settings.sleepTimeout}`);
       }
+      if (brightness !== null) {
+        await esp32SerialManager.sendCommand(`BRIGHTNESS:${brightness}%`);
+      }
+      if (autoDimTimeout !== null) {
+        const timeoutValue = autoDimTimeout === 0 ? 'OFF' : String(autoDimTimeout);
+        await esp32SerialManager.sendCommand(`BRIGHTNESS_DIM_TIMEOUT:${timeoutValue}`);
+      }
+    }
+    
+    if (persistSettings && settingsManager) {
+      if (brightness !== null) {
+        settingsManager.set('displayBrightness', brightness);
+      }
+      if (autoDimTimeout !== null) {
+        settingsManager.set('autoDimTimeout', autoDimTimeout);
+      }
+    }
+
+    if (persistSettings && esp32SerialManager && esp32SerialManager.getConnectionStatus().isConnected) {
+      await esp32SerialManager.sendCommand('SAVE_SETTINGS');
     }
     
     return { success: true };
@@ -1032,440 +1354,20 @@ ipcMain.handle('get-lhm-status', async (event) => {
     return {
       isAvailable: lhmProcessManager.isAvailable,
       isRunning: lhmProcessManager.isRunning,
-      consecutiveFailures: lhmProcessManager.consecutiveFailures
+      consecutiveFailures: lhmProcessManager.consecutiveFailures,
+      namespace: activeLhmNamespace
     };
   } catch (error) {
     console.error('Get LHM status error:', error);
     return {
       isAvailable: false,
       isRunning: false,
-      consecutiveFailures: 999
+      consecutiveFailures: 999,
+      namespace: null
     };
   }
 });
 
-// Skin Upload IPC Handlers
-ipcMain.handle('upload-skin', async (event, { fileData, fileName, skinName, validateOnly = false }) => {
-  const fs = require('fs').promises;
-  const os = require('os');
-  const path = require('path');
-  
-  let tempFilePath = null;
-  
-  try {
-    if (!skinManager) {
-      throw new Error('Skin manager not initialized');
-    }
-    
-    if (!esp32SerialManager && !validateOnly) {
-      throw new Error('ESP32 serial manager not initialized');
-    }
-    
-    console.log(`📤 ${validateOnly ? 'Validating' : 'Uploading'} skin "${skinName}" from ${fileName}`);
-    
-    // Create temporary file from file data
-    tempFilePath = path.join(os.tmpdir(), `bongo-upload-${Date.now()}-${fileName}`);
-    await fs.writeFile(tempFilePath, Buffer.from(fileData));
-    
-    // Progress callback to send updates to renderer
-    const progressCallback = (progress) => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('upload-progress', {
-          percentage: progress.progress || 0,
-          message: progress.message || 'Processing...',
-          phase: progress.phase || 'unknown'
-        });
-      }
-    };
-    
-    const result = await skinManager.uploadSkinFromZip(
-      tempFilePath, 
-      skinName, 
-      esp32SerialManager, 
-      validateOnly, 
-      progressCallback
-    );
-    
-    return { success: true, ...result };
-    
-  } catch (error) {
-    console.error('Upload skin error:', error);
-    return { success: false, error: error.message };
-  } finally {
-    // Cleanup temporary file
-    if (tempFilePath) {
-      try {
-        await fs.unlink(tempFilePath);
-      } catch (cleanupError) {
-        console.warn('Failed to cleanup temp file:', cleanupError);
-      }
-    }
-  }
-});
-
-// New Transfer File Upload IPC Handler
-ipcMain.handle('upload-transfer-file', async (event, { transferData, fileName }) => {
-  try {
-    if (!esp32SerialManager || !esp32SerialManager.getConnectionStatus().isConnected) {
-      throw new Error('ESP32 not connected. Please connect to device first.');
-    }
-    
-    console.log(`📤 Uploading transfer file "${fileName}" for skin "${transferData.skin_name}"`);
-    
-    // Progress callback to send updates to renderer
-    const progressCallback = (progress) => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('upload-progress', {
-          percentage: progress.progress || 0,
-          message: progress.message || 'Processing...',
-          phase: progress.phase || 'uploading'
-        });
-      }
-    };
-    
-    // Use the new simple transfer protocol
-    const result = await uploadTransferToESP32(transferData, progressCallback);
-    
-    return { success: true, ...result };
-    
-  } catch (error) {
-    console.error('Upload transfer file error:', error);
-    return { success: false, error: error.message };
-  }
-});
-
-/**
- * Simple transfer function using pre-processed chunks
- */
-// Helper function to wait for ESP32 response using serial-data events
-function waitForESP32Response(expectedText, timeoutMs = 3000) {
-  return new Promise((resolve, reject) => {
-    let timeoutId;
-    let responseBuffer = '';
-    
-    const cleanup = () => {
-      if (timeoutId) clearTimeout(timeoutId);
-      if (eventEmitter) {
-        eventEmitter.removeListener('serial-data', responseHandler);
-      }
-    };
-    
-    const responseHandler = (data) => {
-      responseBuffer += data + '\n';
-      console.log(`Waiting for "${expectedText}", received: ${data}`);
-      
-      if (data.includes(expectedText)) {
-        cleanup();
-        resolve(data);
-      }
-    };
-    
-    // Set timeout
-    timeoutId = setTimeout(() => {
-      cleanup();
-      reject(new Error(`Timeout waiting for "${expectedText}" after ${timeoutMs}ms. Buffer: ${responseBuffer}`));
-    }, timeoutMs);
-    
-    // Listen for serial data events
-    if (eventEmitter) {
-      eventEmitter.on('serial-data', responseHandler);
-    } else {
-      cleanup();
-      reject(new Error('EventEmitter not initialized'));
-    }
-  });
-}
-
-async function uploadTransferToESP32(transferData, progressCallback) {
-  try {
-    const skinName = transferData.skin_name;
-    const totalChunks = transferData.total_chunks;
-    let processedChunks = 0;
-    
-    if (progressCallback) {
-      progressCallback({ progress: 0, message: `Starting upload of ${skinName}...`, phase: 'preparing' });
-    }
-    
-    // Start upload session with manual response waiting
-    await esp32SerialManager.sendCommand(`UPLOAD_START:${skinName}:${totalChunks}`);
-    
-    // Wait for SESSION_READY response manually  
-    const sessionResponse = await waitForESP32Response('SESSION_READY', 10000);
-    if (!sessionResponse || !sessionResponse.includes('SESSION_READY')) {
-      // Check if it's a SESSION_FAILED response
-      if (sessionResponse && sessionResponse.includes('SESSION_FAILED')) {
-        throw new Error(`ESP32 storage error: Failed to create skin directory. This usually means:\n\n• Device storage is full\n• Filesystem is corrupted\n• Device needs to be reset\n\nTry:\n1. Reset the ESP32 device\n2. Clear all skins to free space\n3. Check device storage capacity`);
-      }
-      throw new Error(`Failed to start upload session. Expected SESSION_READY but got: ${sessionResponse || 'no response'}.\n\nPossible issues:\n• ESP32 connection lost\n• Device storage problems\n• Firmware compatibility issue`);
-    }
-    
-    // Upload each file's chunks
-    for (const [fileIndex, file] of transferData.files.entries()) {
-      if (progressCallback) {
-        progressCallback({ 
-          progress: (processedChunks / totalChunks) * 100, 
-          message: `Uploading ${file.filename}...`,
-          phase: 'uploading'
-        });
-      }
-      
-      // Send file start command and wait for response
-      await esp32SerialManager.sendCommand(`FILE_START:${file.filename}:${file.size}`);
-      const fileResponse = await waitForESP32Response('READY', 3000);
-      if (!fileResponse || !fileResponse.includes('READY')) {
-        throw new Error(`Failed to start file ${file.filename}: ${fileResponse}`);
-      }
-      
-      // Send all chunks for this file
-      for (const chunk of file.chunks) {
-        const command = `CHUNK:${chunk.sequence}:${chunk.data}`;
-        
-        // Send chunk and wait for ACK
-        await esp32SerialManager.sendCommand(command);
-        const response = await waitForESP32Response(`ACK:${chunk.sequence}`, 2000);
-        
-        // Validate ACK response
-        const expectedAck = `ACK:${chunk.sequence}`;
-        if (!response || !response.includes(expectedAck)) {
-          if (response && response.includes('CHUNK_FAILED')) {
-            throw new Error(`Chunk ${chunk.sequence} failed on ESP32: ${response}`);
-          } else if (response && response.includes('ERROR')) {
-            throw new Error(`ESP32 error on chunk ${chunk.sequence}: ${response}`);
-          } else {
-            throw new Error(`No ACK received for chunk ${chunk.sequence}. Got: ${response}`);
-          }
-        }
-        
-        processedChunks++;
-        
-        // Update progress every 10 chunks for smoother progress bar
-        if (processedChunks % 10 === 0 && progressCallback) {
-          const progressPercent = Math.round((processedChunks / totalChunks) * 90); // Reserve 10% for completion
-          progressCallback({ 
-            progress: progressPercent, 
-            message: `Uploading... ${processedChunks}/${totalChunks} chunks (${progressPercent}%)`,
-            phase: 'uploading'
-          });
-        }
-      }
-      
-      // Send file end command and wait for response
-      await esp32SerialManager.sendCommand(`FILE_END:${file.filename}`);
-      const endResponse = await waitForESP32Response('COMPLETE', 3000);
-      if (!endResponse || !endResponse.includes('COMPLETE')) {
-        throw new Error(`Failed to complete file ${file.filename}: ${endResponse}`);
-      }
-      
-      // Update progress after each file
-      if (progressCallback) {
-        const fileProgress = Math.round(((fileIndex + 1) / transferData.files.length) * 85); // 85% for file upload
-        progressCallback({ 
-          progress: fileProgress, 
-          message: `Completed file ${fileIndex + 1}/${transferData.files.length}...`,
-          phase: 'uploading'
-        });
-      }
-    }
-    
-    // Finalizing upload
-    if (progressCallback) {
-      progressCallback({ progress: 95, message: `Finalizing upload...`, phase: 'finalizing' });
-    }
-    
-    // Finish upload session and wait for response
-    await esp32SerialManager.sendCommand(`UPLOAD_END:${skinName}`);
-    const sessionEndResponse = await waitForESP32Response('SESSION_COMPLETE', 3000);
-    if (!sessionEndResponse || !sessionEndResponse.includes('SESSION_COMPLETE')) {
-      throw new Error(`Failed to complete upload session: ${sessionEndResponse}`);
-    }
-    
-    if (progressCallback) {
-      progressCallback({ progress: 100, message: `Upload complete! Skin "${skinName}" ready.`, phase: 'completed' });
-    }
-    
-    console.log(`✅ Transfer upload completed for skin: ${skinName}`);
-    return { message: `Skin "${skinName}" uploaded successfully` };
-    
-  } catch (error) {
-    console.error('Transfer upload failed:', error);
-    throw error;
-  }
-}
-
-ipcMain.handle('get-uploaded-skins', async () => {
-  try {
-    if (!esp32SerialManager || !esp32SerialManager.getConnectionStatus().isConnected) {
-      return []; // Return empty if not connected
-    }
-    
-    // Send command to get skin list from ESP32
-    await esp32SerialManager.sendCommand('SKIN_LIST');
-    
-    // Wait for the complete skin list response
-    const skinList = [];
-    let timeoutCount = 0;
-    const maxTimeouts = 10; // 3 seconds total
-    
-    // Collect responses until we get SKIN_LIST_END
-    while (timeoutCount < maxTimeouts) {
-      try {
-        const response = await waitForESP32Response('SKIN_', 300); // Wait for any SKIN_ response
-        console.log('📋 Skin list response:', response);
-        
-        if (response.includes('SKIN_LIST_END')) {
-          console.log('📋 Skin list collection complete');
-          break;
-        }
-        
-        // Parse any SKIN_AVAILABLE lines we've collected
-        if (response.startsWith('SKIN_AVAILABLE:')) {
-          const skinName = response.substring('SKIN_AVAILABLE:'.length).trim();
-          if (skinName && !skinList.find(s => s.name === skinName)) {
-            console.log('📋 Found skin:', skinName);
-            skinList.push({
-              name: skinName,
-              displayName: skinName,
-              status: 'Uploaded skin',
-              current: false
-            });
-          }
-        }
-        
-      } catch (error) {
-        timeoutCount++;
-        console.log(`📋 Skin list timeout ${timeoutCount}/${maxTimeouts}`);
-        if (timeoutCount >= maxTimeouts) {
-          console.log('⚠️ Skin list collection timeout, using what we have');
-          break;
-        }
-      }
-    }
-    
-    console.log('Found uploaded skins:', skinList);
-    return skinList;
-    
-  } catch (error) {
-    console.error('Get uploaded skins error:', error);
-    return [];
-  }
-});
-
-ipcMain.handle('get-available-skins', async () => {
-  try {
-    const skins = [
-      { name: 'stock', displayName: 'Stock (Default)', current: true, status: 'Built-in sprites' }
-    ];
-    
-    // TODO: Add logic to get uploaded skins from ESP32
-    
-    return skins;
-    
-  } catch (error) {
-    console.error('Get available skins error:', error);
-    return [{ name: 'stock', displayName: 'Stock (Default)', current: true, status: 'Built-in sprites' }];
-  }
-});
-
-ipcMain.handle('apply-skin', async (event, skinName) => {
-  try {
-    if (!esp32SerialManager || !esp32SerialManager.getConnectionStatus().isConnected) {
-      throw new Error('ESP32 not connected');
-    }
-    
-    if (skinName === 'stock') {
-      await esp32SerialManager.sendCommand('SKIN_LOAD_STOCK');
-      const response = await waitForESP32Response('SKIN_LOADED', 5000);
-      if (!response.includes('SKIN_LOADED')) {
-        throw new Error(`Failed to load stock skin: ${response}`);
-      }
-    } else {
-      await esp32SerialManager.sendCommand(`SKIN_LOAD:${skinName}`);
-      const response = await waitForESP32Response('SKIN_LOADED', 5000);
-      if (!response.includes('SKIN_LOADED')) {
-        throw new Error(`Failed to load skin ${skinName}: ${response}`);
-      }
-    }
-    
-    console.log(`✅ Successfully applied skin: ${skinName}`);
-    return { success: true };
-    
-  } catch (error) {
-    console.error('Apply skin error:', error);
-    return { success: false, error: error.message };
-  }
-});
-
-ipcMain.handle('reset-to-stock', async () => {
-  try {
-    if (!esp32SerialManager || !esp32SerialManager.getConnectionStatus().isConnected) {
-      throw new Error('ESP32 not connected');
-    }
-    
-    await esp32SerialManager.sendCommand('SKIN_LOAD_STOCK');
-    return { success: true };
-    
-  } catch (error) {
-    console.error('Reset to stock error:', error);
-    return { success: false, error: error.message };
-  }
-});
-
-ipcMain.handle('clear-all-skins', async () => {
-  try {
-    if (!esp32SerialManager || !esp32SerialManager.getConnectionStatus().isConnected) {
-      throw new Error('ESP32 not connected');
-    }
-    
-    await esp32SerialManager.sendCommand('SKIN_CLEAR_FS');
-    return { success: true };
-    
-  } catch (error) {
-    console.error('Clear all skins error:', error);
-    return { success: false, error: error.message };
-  }
-});
-
-// Handle skin preview path
-ipcMain.handle('get-skin-preview', async (event, skinName) => {
-  try {
-    const previewPath = await skinManager.getSkinPreviewPath(skinName);
-    return { success: true, previewPath };
-  } catch (error) {
-    console.error('Failed to get skin preview:', error);
-    return { success: false, error: error.message };
-  }
-});
-
-ipcMain.handle('load-skin', async (event, skinName) => {
-  try {
-    if (!esp32SerialManager || !esp32SerialManager.getConnectionStatus().isConnected) {
-      throw new Error('ESP32 not connected');
-    }
-    
-    await esp32SerialManager.sendCommand(`SKIN_LOAD:${skinName}`);
-    return { success: true };
-    
-  } catch (error) {
-    console.error('Load skin error:', error);
-    return { success: false, error: error.message };
-  }
-});
-
-ipcMain.handle('delete-skin', async (event, skinName) => {
-  try {
-    if (!esp32SerialManager || !esp32SerialManager.getConnectionStatus().isConnected) {
-      throw new Error('ESP32 not connected');
-    }
-    
-    // TODO: Implement skin deletion command on ESP32
-    // For now, just return success
-    return { success: true };
-    
-  } catch (error) {
-    console.error('Delete skin error:', error);
-    return { success: false, error: error.message };
-  }
-});
 
 // Cleanup on app quit
 app.on('before-quit', async () => {

@@ -1,37 +1,94 @@
+#include <Arduino.h>
 #include <lvgl.h>
 #include <TFT_eSPI.h>
 #include <WiFi.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <ctype.h>
 #include <EEPROM.h>
-#include <LittleFS.h>
 #include <FS.h>
+#if defined(ARDUINO_ARCH_ESP32)
+#include <esp32-hal-ledc.h>
+#endif
 #include <string>
 #include "Free_Fonts.h"
 #include "animations_sprites.h"
 #include "v2_sprite_loader.h"  // V2 Dynamic Sprite System
+#include "elements_registry.h"
+#include "skins_registry.h"
+
+#ifndef CAT_SIZE
+#define CAT_SIZE 64   // Base sprite size
+#endif
 
 // Display settings
 #define SCREEN_WIDTH 240
 #define SCREEN_HEIGHT 320
+
+static const uint8_t BACKLIGHT_BRIGHTNESS_MIN = 0;
+static const uint8_t BACKLIGHT_BRIGHTNESS_MAX = 255;
+static const uint8_t BACKLIGHT_DEFAULT_BRIGHTNESS = BACKLIGHT_BRIGHTNESS_MAX;
+static const uint8_t BACKLIGHT_DIM_PERCENT = 20;
+static const uint16_t BACKLIGHT_DIM_TIMEOUT_DEFAULT_MINUTES = 5;
+static const uint16_t BACKLIGHT_DIM_TIMEOUT_MIN_MINUTES = 0;
+static const uint16_t BACKLIGHT_DIM_TIMEOUT_MAX_MINUTES = 240;
 
 // Configuration settings structure
 struct BongoCatSettings {
     bool show_wpm = true;
     bool show_time = true;
     bool time_format_24h = true;
+    bool brightness_initialized = false;
     int sleep_timeout_minutes = 5;
     float animation_sensitivity = 1.0;
+    uint8_t backlight_brightness = BACKLIGHT_DEFAULT_BRIGHTNESS;
+    uint16_t backlight_dim_timeout_minutes = BACKLIGHT_DIM_TIMEOUT_DEFAULT_MINUTES;
     uint32_t checksum = 0;  // For validation
-};
+}; 
 
 // EEPROM settings
 #define SETTINGS_ADDRESS 0
 #define SETTINGS_SIZE sizeof(BongoCatSettings)
 #define EEPROM_SIZE 512  // ESP32 EEPROM size
+static const uint8_t SETTINGS_VERSION = 3;
+static const int SETTINGS_VERSION_ADDRESS = SETTINGS_ADDRESS + SETTINGS_SIZE;
 
 // Global settings instance
 BongoCatSettings settings;
 
 TFT_eSPI tft = TFT_eSPI();
+
+static uint8_t current_backlight_brightness = BACKLIGHT_DEFAULT_BRIGHTNESS;
+static bool backlight_is_dimmed = false;
+static uint32_t last_user_activity_ms = 0;
+
+#if defined(TFT_BACKLIGHT_ON)
+#if (TFT_BACKLIGHT_ON == LOW)
+static const int BACKLIGHT_ON_LEVEL = LOW;
+static const int BACKLIGHT_OFF_LEVEL = HIGH;
+#else
+static const int BACKLIGHT_ON_LEVEL = HIGH;
+static const int BACKLIGHT_OFF_LEVEL = LOW;
+#endif
+#else
+static const int BACKLIGHT_ON_LEVEL = HIGH;
+static const int BACKLIGHT_OFF_LEVEL = LOW;
+#endif
+
+#if defined(ARDUINO_ARCH_ESP32) && defined(TFT_BL)
+static const int BACKLIGHT_PWM_CHANNEL = 4;
+static const uint32_t BACKLIGHT_PWM_FREQUENCY = 20000; // 20kHz to avoid visible flicker
+static const uint8_t BACKLIGHT_PWM_RESOLUTION = 8;
+static bool backlight_pwm_ready = false;
+#endif
+
+void initBacklightControl();
+void applyBacklightBrightness(uint8_t brightness);
+void refreshBacklightOutput();
+uint8_t computeDimmedBrightness(uint8_t baseBrightness);
+void setBacklightDimmed(bool dimmed);
+void noteUserActivity(uint32_t now);
+void updateBacklightAutoDim(uint32_t now);
 
 // LVGL display buffer - CRITICAL FIX: Increased from 2,400 to 24,000 pixels
 static lv_disp_draw_buf_t draw_buf;
@@ -40,6 +97,114 @@ static lv_color_t buf[SCREEN_WIDTH * 100];  // 24,000 pixels (31% of 240x320 scr
 // Animation system with sprites
 sprite_manager_t sprite_manager;
 lv_obj_t * cat_canvas = NULL;
+
+// Per-layer image-byte-swap (for assets exported with opposite endianness)
+static bool g_layerSwap[NUM_LAYERS] = { false };
+static const lv_img_dsc_t* g_lastSprite[NUM_LAYERS] = { nullptr };
+static lv_img_dsc_t g_swappedDesc[NUM_LAYERS];
+static uint8_t* g_swappedBuf[NUM_LAYERS] = { nullptr };
+static size_t g_swappedSize[NUM_LAYERS] = { 0 };
+
+static void refreshSkinSprites();
+
+static const lv_img_dsc_t* maybeSwapSpriteForLayer(int layer, const lv_img_dsc_t* src) {
+    if (!src || layer < 0 || layer >= NUM_LAYERS) return src;
+    if (!g_layerSwap[layer]) return src;
+    if (!skins_sprite_requires_byte_swap(src)) {
+        g_lastSprite[layer] = nullptr;
+        return src;
+    }
+    if (!(src->header.cf == LV_IMG_CF_TRUE_COLOR ||
+          src->header.cf == LV_IMG_CF_TRUE_COLOR_ALPHA ||
+          src->header.cf == LV_IMG_CF_RGB565A8)) {
+        return src; // only swap 16-bit true color formats
+    }
+
+    if (g_lastSprite[layer] != src || g_swappedSize[layer] < src->data_size) {
+        if (g_swappedBuf[layer]) { free(g_swappedBuf[layer]); g_swappedBuf[layer] = nullptr; }
+        g_swappedBuf[layer] = (uint8_t*)malloc(src->data_size);
+        if (!g_swappedBuf[layer]) return src; // OOM fallback
+        g_swappedSize[layer] = src->data_size;
+        g_lastSprite[layer] = src;
+
+        memcpy(g_swappedBuf[layer], src->data, src->data_size);
+
+        size_t total_px = (size_t)src->header.w * (size_t)src->header.h;
+        if (src->header.cf == LV_IMG_CF_TRUE_COLOR_ALPHA) {
+            const size_t bpp = LV_IMG_PX_SIZE_ALPHA_BYTE;
+            for (size_t p = 0; p < total_px; ++p) {
+                size_t base = p * bpp;
+                uint8_t t = g_swappedBuf[layer][base];
+                g_swappedBuf[layer][base] = g_swappedBuf[layer][base + 1];
+                g_swappedBuf[layer][base + 1] = t;
+            }
+        } else {
+            size_t color_len = src->data_size;
+            if (src->header.cf == LV_IMG_CF_RGB565A8) {
+                size_t alpha_len = total_px;
+                if (src->data_size > alpha_len) color_len = src->data_size - alpha_len; else color_len = 0;
+            }
+            for (size_t i = 0; i + 1 < color_len; i += 2) {
+                uint8_t t = g_swappedBuf[layer][i];
+                g_swappedBuf[layer][i] = g_swappedBuf[layer][i + 1];
+                g_swappedBuf[layer][i + 1] = t;
+            }
+        }
+
+        g_swappedDesc[layer] = *src;
+        g_swappedDesc[layer].data = g_swappedBuf[layer];
+    }
+    return &g_swappedDesc[layer];
+}
+
+static void refreshSkinSprites() {
+    // Body depends on ear twitch animation state
+    if (sprite_manager.ear_twitching) {
+        sprite_manager.current_sprites[LAYER_BODY] = v2_get_sprite(SPRITE_BODYEARTWITCH);
+    } else {
+        sprite_manager.current_sprites[LAYER_BODY] = v2_get_sprite(SPRITE_STANDARDBODY1);
+    }
+
+    // Table remains constant but ensure pointer refreshed
+    sprite_manager.current_sprites[LAYER_TABLE] = v2_get_sprite(SPRITE_TABLE1);
+
+    // Determine appropriate face sprite
+    if (sprite_manager.blinking) {
+        sprite_manager.current_sprites[LAYER_FACE] = v2_get_sprite(SPRITE_BLINK_FACE);
+    } else if (sprite_manager.current_state == ANIM_STATE_IDLE_STAGE3 ||
+               sprite_manager.current_state == ANIM_STATE_IDLE_STAGE4) {
+        sprite_manager.current_sprites[LAYER_FACE] = v2_get_sprite(SPRITE_SLEEPY_FACE);
+    } else if (sprite_manager.is_streak_mode &&
+               (sprite_manager.paw_animation_active || sprite_manager.current_state == ANIM_STATE_TYPING_STREAK)) {
+        sprite_manager.current_sprites[LAYER_FACE] = v2_get_sprite(SPRITE_HAPPY_FACE);
+    } else {
+        sprite_manager.current_sprites[LAYER_FACE] = v2_get_sprite(SPRITE_STOCK_FACE);
+    }
+
+    // Refresh paw sprite based on current animation frame/state
+    if (sprite_manager.paw_animation_active) {
+        uint8_t frame = sprite_manager.paw_frame % 4;
+        switch (frame) {
+            case 0:
+                sprite_manager.current_sprites[LAYER_PAWS] = v2_get_sprite(SPRITE_LEFTPAWDOWN);
+                break;
+            case 1:
+                sprite_manager.current_sprites[LAYER_PAWS] = v2_get_sprite(SPRITE_TWOPAWSUP);
+                break;
+            case 2:
+                sprite_manager.current_sprites[LAYER_PAWS] = v2_get_sprite(SPRITE_RIGHTPAWDOWN);
+                break;
+            default:
+                sprite_manager.current_sprites[LAYER_PAWS] = v2_get_sprite(SPRITE_TWOPAWSUP);
+                break;
+        }
+    } else if (sprite_manager.current_state == ANIM_STATE_IDLE_STAGE1) {
+        sprite_manager.current_sprites[LAYER_PAWS] = v2_get_sprite(SPRITE_TWOPAWSUP);
+    } else {
+        sprite_manager.current_sprites[LAYER_PAWS] = NULL;
+    }
+}
+
 uint32_t last_frame_time = 0;
 bool animation_paused = false;
 
@@ -52,35 +217,10 @@ uint32_t last_command_time = 0;   // Track when last command received
 // Simplified animation performance (removed aggressive frame limiting)
 uint32_t frame_skip_counter = 0;
 
-// Cat positioning (restored to original working method)
-#define CAT_SIZE 64   // Base sprite size
-
 // System stats display
 lv_obj_t * screen = NULL;
 
-// File upload state
-struct file_upload_state_t {
-    fs::File upload_file;
-    String current_path;
-    size_t expected_size;
-    size_t received_bytes;          // Actual bytes written to file
-    size_t electron_progress_bytes; // Bytes from Electron's perspective (including padding)
-    bool upload_active;
-    uint32_t last_activity_ms;
-} file_upload_state;
-
-// Simple transfer upload state (NEW - for JSON-based uploads)
-struct simple_transfer_state_t {
-    String current_skin_name;
-    String current_filename;
-    fs::File current_file;
-    size_t expected_size;
-    size_t received_bytes;
-    bool session_active;
-    bool file_active;
-    uint32_t last_activity_ms;
-} simple_transfer_state;
-
+// Global UI elements (must be available regardless of legacy upload feature)
 lv_obj_t * wpm_label = NULL;
 lv_obj_t * time_label = NULL;
 
@@ -89,58 +229,67 @@ int wpm_speed = 0;
 String current_time_str = "00:00";
 bool time_initialized = false;  // Track if we've received time from Electron
 
+static bool isDigitsOnly(const String& value) {
+    if (value.length() == 0) {
+        return false;
+    }
+    for (size_t i = 0; i < value.length(); ++i) {
+        if (!isdigit(static_cast<unsigned char>(value[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool parseTimeComponents(const String& raw, int& hourOut, int& minuteOut) {
+    String trimmed = raw;
+    trimmed.trim();
+    int colonIndex = trimmed.indexOf(':');
+    if (colonIndex < 1 || colonIndex > 2) {
+        return false;
+    }
+
+    String hourPart = trimmed.substring(0, colonIndex);
+    String minutePart = trimmed.substring(colonIndex + 1);
+
+    if (!isDigitsOnly(hourPart)) {
+        return false;
+    }
+
+    // Trim any trailing spaces or suffixes after minutes
+    int nonDigitIndex = -1;
+    for (size_t i = 0; i < minutePart.length(); ++i) {
+        if (!isdigit(static_cast<unsigned char>(minutePart[i]))) {
+            nonDigitIndex = static_cast<int>(i);
+            break;
+        }
+    }
+    if (nonDigitIndex >= 0) {
+        minutePart = minutePart.substring(0, nonDigitIndex);
+    }
+    if (minutePart.length() > 2) {
+        minutePart = minutePart.substring(0, 2);
+    }
+    if (!isDigitsOnly(minutePart)) {
+        return false;
+    }
+
+    int hourCandidate = hourPart.toInt();
+    int minuteCandidate = minutePart.toInt();
+    if (hourCandidate < 0 || hourCandidate > 23) {
+        return false;
+    }
+    if (minuteCandidate < 0 || minuteCandidate > 59) {
+        return false;
+    }
+
+    hourOut = hourCandidate;
+    minuteOut = minuteCandidate;
+    return true;
+}
+
 // Security: Upload coordination
 bool upload_in_progress = false;
-
-// CRC32 implementation for integrity checking
-class CRC32 {
-public:
-    static const uint32_t polynomial = 0xEDB88320;
-    static uint32_t table[256];
-    static bool table_initialized;
-    
-    static void init_table() {
-        if (table_initialized) return;
-        
-        for (uint32_t i = 0; i < 256; i++) {
-            uint32_t crc = i;
-            for (uint32_t j = 0; j < 8; j++) {
-                if (crc & 1) {
-                    crc = (crc >> 1) ^ polynomial;
-                } else {
-                    crc >>= 1;
-                }
-            }
-            table[i] = crc;
-        }
-        table_initialized = true;
-    }
-    
-    static uint32_t init() {
-        init_table();
-        return 0xFFFFFFFF;
-    }
-    
-    static void update(uint32_t& crc, const uint8_t* data, size_t length) {
-        init_table();
-        for (size_t i = 0; i < length; i++) {
-            crc = table[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
-        }
-    }
-    
-    static uint32_t final(uint32_t crc) {
-        return crc ^ 0xFFFFFFFF;
-    }
-    
-    static uint32_t of(const uint8_t* data, size_t length) {
-        uint32_t crc = init();
-        update(crc, data, length);
-        return final(crc);
-    }
-};
-
-uint32_t CRC32::table[256];
-bool CRC32::table_initialized = false;
 
 // Streaming line reader for handling long commands without buffer overflow
 class StreamingLineReader {
@@ -184,48 +333,6 @@ public:
 
 // Global streaming line reader instance
 StreamingLineReader line_reader;
-
-// New upload protocol state
-struct upload_protocol_state_t {
-    String skin_name;
-    int total_files;
-    int files_received;
-    bool upload_active;
-    
-    // Current file state
-    String current_filename;
-    size_t expected_file_size;
-    size_t received_bytes;
-    int expected_seq;
-    uint32_t file_crc;
-    fs::File current_file;
-    
-    // Protocol settings
-    int b64_max_length;
-    int bin_chunk_size;
-    
-    // Activity tracking
-    uint32_t last_activity_ms;
-    
-    void reset() {
-        upload_active = false;
-        skin_name = "";
-        total_files = 0;
-        files_received = 0;
-        current_filename = "";
-        expected_file_size = 0;
-        received_bytes = 0;
-        expected_seq = 0;
-        file_crc = CRC32::init();
-        if (current_file) current_file.close();
-        b64_max_length = 100; // Safe default
-        bin_chunk_size = 75;  // (100/4)*3
-        last_activity_ms = millis();
-    }
-};
-
-// Global instance of new upload protocol state
-upload_protocol_state_t new_upload_state;
 
 // SECURITY FUNCTIONS
 // Validate skin/file names to prevent path traversal attacks
@@ -282,7 +389,7 @@ void my_disp_flush(lv_disp_drv_t *disp, const lv_area_t *area, lv_color_t *color
 
     tft.startWrite();
     tft.setAddrWindow(area->x1, area->y1, w, h);
-    tft.pushColors((uint16_t*)&color_p->full, w * h, true);
+    tft.pushColors((uint16_t*)&color_p->full, w * h, false);
     tft.endWrite();
 
     lv_disp_flush_ready(disp);
@@ -359,13 +466,20 @@ const int STAT_LINE_SPACING = 20;    // Spacing between stat lines (tighter)
 
 // Dynamic stats configuration function
 void configureDynamicStats(String config) {
-    // Validate input
+    config.trim();
+
+    static String lastConfig = "";
+
     if (config.length() == 0) {
+        if (lastConfig.length() > 0) {
+            Serial.println("🧹 Clearing dynamic stats configuration");
+            lastConfig = "";
+            clearDynamicStats();
+            activeDynamicStatsCount = 0;
+        }
         return;
     }
     
-    // Only clear if configuration actually changed (CRITICAL: prevents unnecessary object recreation)
-    static String lastConfig = "";
     if (config == lastConfig) {
         Serial.println("🔄 DEBUG: STATS_CONFIG unchanged, skipping reconfiguration");
         return; // Same configuration, no need to reconfigure
@@ -745,30 +859,131 @@ void clearDynamicStats() {
 
 // Update time display  
 void updateTimeDisplay() {
-    if (time_label && current_time_str.length() > 0) {
-        String display_time = current_time_str;
-        
-        // Convert to 12-hour format if needed
-        if (!settings.time_format_24h && current_time_str.length() == 5) {
-            int hour = current_time_str.substring(0, 2).toInt();
-            String minute = current_time_str.substring(3, 5);
-            String ampm = (hour >= 12) ? "PM" : "AM";
-            
-            if (hour == 0) hour = 12;      // 00:xx -> 12:xx AM
-            else if (hour > 12) hour -= 12; // 13:xx -> 1:xx PM
-            
-            display_time = String(hour) + ":" + minute + " " + ampm;
+    if (!time_label) {
+        return;
+    }
+
+    int hour24 = 0;
+    int minute = 0;
+    if (!parseTimeComponents(current_time_str, hour24, minute)) {
+        return;
+    }
+
+    char formatted[12] = {0};
+    if (!settings.time_format_24h) {
+        const bool isPM = hour24 >= 12;
+        int hour12 = hour24 % 12;
+        if (hour12 == 0) {
+            hour12 = 12;
         }
-        
-        lv_label_set_text(time_label, display_time.c_str());
-        
-        // Debug output for time updates
-        if (!time_initialized) {
-            Serial.print("🕐 Time initialized: ");
-            Serial.println(display_time);
-            time_initialized = true;
+        snprintf(formatted, sizeof(formatted), "%d:%02d %s", hour12, minute, isPM ? "PM" : "AM");
+    } else {
+        snprintf(formatted, sizeof(formatted), "%02d:%02d", hour24, minute);
+    }
+
+    lv_label_set_text(time_label, formatted);
+
+    if (!time_initialized) {
+        Serial.print("🕐 Time initialized: ");
+        Serial.println(formatted);
+        time_initialized = true;
+    }
+}
+
+void applyBacklightBrightness(uint8_t brightness) {
+    current_backlight_brightness = brightness;
+#if defined(TFT_BL)
+#if defined(ARDUINO_ARCH_ESP32)
+    if (backlight_pwm_ready) {
+        const uint32_t maxDuty = (1U << BACKLIGHT_PWM_RESOLUTION) - 1;
+        uint32_t duty = ((uint32_t)brightness * maxDuty) / BACKLIGHT_BRIGHTNESS_MAX;
+#if defined(TFT_BACKLIGHT_ON) && (TFT_BACKLIGHT_ON == LOW)
+        duty = maxDuty - duty;
+#endif
+        ledcWriteChannel(BACKLIGHT_PWM_CHANNEL, duty);
+        return;
+    }
+#endif
+    pinMode(TFT_BL, OUTPUT);
+    digitalWrite(TFT_BL, (brightness > 0) ? BACKLIGHT_ON_LEVEL : BACKLIGHT_OFF_LEVEL);
+#else
+    (void)brightness;
+#endif
+}
+
+uint8_t computeDimmedBrightness(uint8_t baseBrightness) {
+    if (baseBrightness == 0) return 0;
+    uint32_t scaled = (uint32_t)baseBrightness * BACKLIGHT_DIM_PERCENT;
+    uint8_t dimmed = (uint8_t)((scaled + 50) / 100);
+    if (dimmed == 0 && baseBrightness > 0) dimmed = 1;
+    if (dimmed > baseBrightness) dimmed = baseBrightness;
+    return dimmed;
+}
+
+void refreshBacklightOutput() {
+    uint8_t target = backlight_is_dimmed
+        ? computeDimmedBrightness(settings.backlight_brightness)
+        : settings.backlight_brightness;
+    applyBacklightBrightness(target);
+}
+
+void setBacklightDimmed(bool dimmed) {
+    if (dimmed == backlight_is_dimmed) return;
+    backlight_is_dimmed = dimmed;
+    refreshBacklightOutput();
+    if (dimmed) {
+        Serial.println("💡 Auto-dim active: backlight reduced to 20%");
+    } else {
+        Serial.println("💡 Backlight restored to saved level");
+    }
+}
+
+void noteUserActivity(uint32_t now) {
+    last_user_activity_ms = now;
+    if (backlight_is_dimmed) {
+        setBacklightDimmed(false);
+    }
+}
+
+void updateBacklightAutoDim(uint32_t now) {
+    uint16_t timeoutMinutes = settings.backlight_dim_timeout_minutes;
+    if (timeoutMinutes == 0) {
+        if (backlight_is_dimmed) {
+            setBacklightDimmed(false);
+        }
+        return;
+    }
+
+    uint32_t timeoutMs = (uint32_t)timeoutMinutes * 60000UL;
+    if (!backlight_is_dimmed) {
+        uint32_t elapsed = now - last_user_activity_ms;
+        if (elapsed >= timeoutMs) {
+            setBacklightDimmed(true);
         }
     }
+}
+
+void initBacklightControl() {
+#if defined(TFT_BL)
+    pinMode(TFT_BL, OUTPUT);
+    digitalWrite(TFT_BL, (settings.backlight_brightness > BACKLIGHT_BRIGHTNESS_MIN) ? BACKLIGHT_ON_LEVEL : BACKLIGHT_OFF_LEVEL);
+#if defined(ARDUINO_ARCH_ESP32)
+    bool attached = ledcAttachChannel(TFT_BL, BACKLIGHT_PWM_FREQUENCY, BACKLIGHT_PWM_RESOLUTION, BACKLIGHT_PWM_CHANNEL);
+    if (attached) {
+        backlight_pwm_ready = true;
+        Serial.printf("💡 LEDC configured (freq=%lu Hz, resolution=%u-bit, channel=%d)\n",
+                      static_cast<unsigned long>(BACKLIGHT_PWM_FREQUENCY),
+                      static_cast<unsigned int>(BACKLIGHT_PWM_RESOLUTION),
+                      BACKLIGHT_PWM_CHANNEL);
+    } else {
+        backlight_pwm_ready = false;
+        Serial.println("❌ LEDC attach failed; using digital backlight control");
+    }
+#endif
+#endif
+    backlight_is_dimmed = false;
+    refreshBacklightOutput();
+    last_user_activity_ms = millis();
 }
 
 // Settings management functions
@@ -788,6 +1003,9 @@ bool validateSettings(const BongoCatSettings* s) {
     // Check if settings are within valid ranges
     if (s->sleep_timeout_minutes < 1 || s->sleep_timeout_minutes > 60) return false;
     if (s->animation_sensitivity < 0.1 || s->animation_sensitivity > 5.0) return false;
+    if (s->backlight_brightness < BACKLIGHT_BRIGHTNESS_MIN || s->backlight_brightness > BACKLIGHT_BRIGHTNESS_MAX) return false;
+    if (s->backlight_dim_timeout_minutes < BACKLIGHT_DIM_TIMEOUT_MIN_MINUTES || 
+        s->backlight_dim_timeout_minutes > BACKLIGHT_DIM_TIMEOUT_MAX_MINUTES) return false;
     
     // Check if checksum matches
     uint32_t expected_checksum = calculateChecksum(s);
@@ -797,21 +1015,56 @@ bool validateSettings(const BongoCatSettings* s) {
 void saveSettings() {
     settings.checksum = calculateChecksum(&settings);
     EEPROM.put(SETTINGS_ADDRESS, settings);
+    EEPROM.write(SETTINGS_VERSION_ADDRESS, SETTINGS_VERSION);
     EEPROM.commit();
-    Serial.println("💾 Settings saved to EEPROM");
+    Serial.print("💾 Settings saved to EEPROM (schema v");
+    Serial.print(static_cast<int>(SETTINGS_VERSION));
+    Serial.println(")");
 }
 
 void loadSettings() {
     BongoCatSettings temp_settings;
     EEPROM.get(SETTINGS_ADDRESS, temp_settings);
-    
-    if (validateSettings(&temp_settings)) {
+
+    uint8_t stored_version = EEPROM.read(SETTINGS_VERSION_ADDRESS);
+    bool versionMismatch = (stored_version != SETTINGS_VERSION);
+
+    if (!versionMismatch && validateSettings(&temp_settings)) {
         settings = temp_settings;
-        Serial.println("📂 Settings loaded from EEPROM");
+        Serial.print("📂 Settings loaded from EEPROM (schema v");
+        Serial.print(static_cast<int>(stored_version));
+        Serial.println(")");
+
+        if (!settings.brightness_initialized) {
+            Serial.println("💡 Brightness not initialized - forcing default level (100%)");
+            settings.backlight_brightness = BACKLIGHT_DEFAULT_BRIGHTNESS;
+            settings.brightness_initialized = true;
+            saveSettings();
+        }
+
+        if (settings.backlight_brightness <= BACKLIGHT_BRIGHTNESS_MIN) {
+            Serial.println("⚠️ Stored brightness was 0 - restoring to full brightness");
+            settings.backlight_brightness = BACKLIGHT_DEFAULT_BRIGHTNESS;
+            settings.brightness_initialized = true;
+            saveSettings();
+        }
+
+        backlight_is_dimmed = false;
+        refreshBacklightOutput();
+        last_user_activity_ms = millis();
         // Note: updateDisplayVisibility() will be called after UI creation
     } else {
-        Serial.println("⚠️ Invalid settings in EEPROM, using defaults");
+        if (versionMismatch) {
+            Serial.print("⚠️ Settings schema mismatch (found v");
+            Serial.print(static_cast<int>(stored_version));
+            Serial.print(", expected v");
+            Serial.print(static_cast<int>(SETTINGS_VERSION));
+            Serial.println(") - resetting to defaults");
+        } else {
+            Serial.println("⚠️ Invalid settings in EEPROM, using defaults");
+        }
         resetSettings();
+        saveSettings();
     }
 }
 
@@ -822,8 +1075,15 @@ void resetSettings() {
     settings.time_format_24h = true;
     settings.sleep_timeout_minutes = 5;
     settings.animation_sensitivity = 1.0;
+    settings.backlight_brightness = BACKLIGHT_DEFAULT_BRIGHTNESS;
+    settings.backlight_dim_timeout_minutes = BACKLIGHT_DIM_TIMEOUT_DEFAULT_MINUTES;
+    settings.brightness_initialized = true;
     settings.checksum = calculateChecksum(&settings);
     
+    backlight_is_dimmed = false;
+    refreshBacklightOutput();
+    last_user_activity_ms = millis();
+
     Serial.println("🔄 Settings reset to factory defaults");
     // Note: updateDisplayVisibility() will be called after UI creation if needed
 }
@@ -856,7 +1116,7 @@ String readSerialCommandSafe() {
     String command = "";
     uint32_t start_time = millis();
     const uint32_t TIMEOUT_MS = 5000; // 5 second timeout
-    const size_t MAX_COMMAND_LENGTH = 1024; // Maximum command length
+    const size_t MAX_COMMAND_LENGTH = 4096; // Increased to support larger upload frames
     
     while (Serial.available() && command.length() < MAX_COMMAND_LENGTH) {
         char c = Serial.read();
@@ -893,6 +1153,7 @@ void handleSerialCommands() {
         uint32_t current_time = millis();
         last_command_time = current_time;  // Update command timestamp
         python_control_mode = true;        // Ensure Electron control is active
+        auto markActivity = [&]() { noteUserActivity(current_time); };
         
         if (command.startsWith("SPEED:")) {
             // Handle speed commands with enhanced logic  
@@ -932,6 +1193,7 @@ void handleSerialCommands() {
             last_command_time = current_time;
             python_control_mode = true;
             sprite_manager.idle_progression_enabled = false;
+            markActivity();
         } else if (command == "STOP") {
             // Explicit stop command - better than IDLE
             sprite_manager_set_state(&sprite_manager, ANIM_STATE_IDLE_STAGE1, current_time);
@@ -939,6 +1201,7 @@ void handleSerialCommands() {
             python_control_mode = true;
             last_command_time = current_time;
             Serial.println("🛑 Received STOP command");
+            markActivity();
             
         } else if (command == "IDLE_START") {
             // Enable idle progression when Electron detects no typing
@@ -960,10 +1223,12 @@ void handleSerialCommands() {
             // Enable streak mode (happy face)
             sprite_manager.is_streak_mode = true;
             Serial.println("😊 Streak mode enabled - happy face!");
+            markActivity();
         } else if (command == "STREAK_OFF") {
             // Disable streak mode
             sprite_manager.is_streak_mode = false;
             Serial.println("😐 Streak mode disabled - normal face");
+            markActivity();
         } else if (command.startsWith("STATS:")) {
             // Parse legacy stats format for WPM only (CPU/RAM now handled by dynamic system)
             String stats = command.substring(6);
@@ -975,16 +1240,27 @@ void handleSerialCommands() {
             }
             
         } else if (command.startsWith("TIME:")) {
-            // Handle time updates from Python script
+            // Handle time updates from Electron companion
             String time_str = command.substring(5);
-            if (time_str.length() == 5 && time_str.charAt(2) == ':') {
-                current_time_str = time_str;
+            int hourCandidate = 0;
+            int minuteCandidate = 0;
+            if (parseTimeComponents(time_str, hourCandidate, minuteCandidate)) {
+                char normalized[6];
+                snprintf(normalized, sizeof(normalized), "%02d:%02d", hourCandidate, minuteCandidate);
+                current_time_str = normalized;
+                updateTimeDisplay();
+            } else {
+                Serial.print("❌ Invalid TIME payload: ");
+                Serial.println(time_str);
             }
-            
+        
         } else if (command.startsWith("WPM:")) {
             // Handle WPM display updates
             wpm_speed = command.substring(4).toInt();
             updateWPM(wpm_speed);
+            if (wpm_speed > 0) {
+                markActivity();
+            }
             
         } else if (command.startsWith("STATS_CONFIG:")) {
             // Handle dynamic stats configuration
@@ -1049,6 +1325,7 @@ void handleSerialCommands() {
                         break;
                 }
                 Serial.println("🎬 Manual paw frame set to: " + String(frame) + " (auto-cycle disabled)");
+            markActivity();
             }
             
         } else if (command == "PAW_IDLE") {
@@ -1061,12 +1338,14 @@ void handleSerialCommands() {
             sprite_manager_set_state(&sprite_manager, ANIM_STATE_TYPING_FAST, current_time);
             sprite_manager.paw_animation_active = false; // Keep manual control
             Serial.println("✨ Keypress effects enabled (TYPING_FAST state)");
+            markActivity();
             
         } else if (command == "KEYPRESS_EFFECTS_OFF") {
             // KEYPRESS-DRIVEN ANIMATION: Disable effects for keypress system
             sprite_manager_set_state(&sprite_manager, ANIM_STATE_TYPING_NORMAL, current_time);
             sprite_manager.paw_animation_active = false; // Keep manual control
             Serial.println("✨ Keypress effects disabled (TYPING_NORMAL state)");
+            markActivity();
             
         } else if (command == "KEYPRESS_HAPPY_ON") {
             // KEYPRESS-DRIVEN ANIMATION: Enable happy face + effects for keypress system
@@ -1074,6 +1353,7 @@ void handleSerialCommands() {
             sprite_manager_set_state(&sprite_manager, ANIM_STATE_TYPING_FAST, current_time);
             sprite_manager.paw_animation_active = false; // Keep manual control
             Serial.println("😊 Keypress happy face + effects enabled");
+            markActivity();
             
         } else if (command == "KEYPRESS_HAPPY_OFF") {
             // KEYPRESS-DRIVEN ANIMATION: Disable happy face + effects for keypress system
@@ -1081,6 +1361,7 @@ void handleSerialCommands() {
             sprite_manager_set_state(&sprite_manager, ANIM_STATE_TYPING_NORMAL, current_time);
             sprite_manager.paw_animation_active = false; // Keep manual control
             Serial.println("😊 Keypress happy face + effects disabled");
+            markActivity();
             
         } else if (command.startsWith("ANIM:")) {
             // Handle specific animation commands from tester
@@ -1099,24 +1380,105 @@ void handleSerialCommands() {
                 sprite_manager_set_state(&sprite_manager, ANIM_STATE_EAR_TWITCH, current_time);
             }
             Serial.println("PONG");
-            
+            markActivity();
+
+        } else if (command == "SKIN_LIST") {
+            size_t count = 0;
+            const char* const* names = skins_get_available_names(&count);
+            Serial.print("🎨 Skins:");
+            for (size_t i = 0; i < count; ++i) {
+                Serial.print(' ');
+                Serial.print(names[i]);
+            }
+            Serial.println();
+
+        } else if (command.startsWith("SKIN:")) {
+            String value = command.substring(5);
+            value.trim();
+            if (value.length() == 0 || value.equalsIgnoreCase("STOCK") || value.equalsIgnoreCase("OFF")) {
+                v2_load_stock_skin();
+                refreshSkinSprites();
+                Serial.println("🐱 Skin set to stock");
+            } else if (v2_load_skin(value.c_str())) {
+                refreshSkinSprites();
+                Serial.println("🐱 Skin set: " + value);
+            } else {
+                Serial.println("❌ Unknown skin: " + value);
+            }
+            markActivity();
+        } else if (command.startsWith("ELEMENT:")) {
+            // Elements (attire) control
+            String value = command.substring(8);
+            value.trim();
+            if (value.equalsIgnoreCase("OFF")) {
+                sprite_manager.current_sprites[LAYER_ATTIRE] = NULL;
+                Serial.println("🧢 Element OFF");
+            } else {
+                const lv_img_dsc_t* elt = elements_get(value.c_str());
+                if (elt != nullptr) {
+                    sprite_manager.current_sprites[LAYER_ATTIRE] = elt;
+                    Serial.println("🧢 Element set: " + value);
+                } else {
+                    Serial.println("❌ Unknown element: " + value);
+                }
+            }
+            markActivity();
+        } else if (command.startsWith("ELEMENT_INVERT:")) {
+            String value = command.substring(15);
+            value.trim();
+            bool enable = value.equalsIgnoreCase("ON") || value.equalsIgnoreCase("TRUE") || value.equals("1");
+            elements_set_invert(enable);
+            Serial.println(String("🧢 Element invert ") + (enable ? "ON" : "OFF"));
+            markActivity();
+        } else if (command.startsWith("ELEMENT_PALETTE:")) {
+            String value = command.substring(16);
+            value.trim();
+            value.toUpperCase();
+            if (value == "ORIG" || value == "NONE") {
+                elements_set_palette_mode(ELEMENT_PALETTE_NONE);
+                Serial.println("🧢 Element palette mode: NONE");
+            } else if (value == "RB" || value == "SWAPRB") {
+                elements_set_palette_mode(ELEMENT_PALETTE_SWAP_RB);
+                Serial.println("🧢 Element palette mode: SWAP_RB");
+            } else if (value == "INV" || value == "INVERT") {
+                elements_set_palette_mode(ELEMENT_PALETTE_INVERT);
+                Serial.println("🧢 Element palette mode: INVERT");
+            } else if (value == "RB_INV" || value == "SWAPRB_INVERT") {
+                elements_set_palette_mode(ELEMENT_PALETTE_SWAP_RB_AND_INVERT);
+                Serial.println("🧢 Element palette mode: SWAP_RB_AND_INVERT");
+            } else if (value == "GB" || value == "SWAPGB") {
+                elements_set_palette_mode(ELEMENT_PALETTE_SWAP_GB);
+                Serial.println("🧢 Element palette mode: SWAP_GB");
+            } else if (value == "RG" || value == "SWAPRG") {
+                elements_set_palette_mode(ELEMENT_PALETTE_SWAP_RG);
+                Serial.println("🧢 Element palette mode: SWAP_RG");
+            } else if (value == "BRG") {
+                elements_set_palette_mode(ELEMENT_PALETTE_ROTATE_BRG);
+                Serial.println("🧢 Element palette mode: ROTATE_BRG");
+            } else if (value == "GRB") {
+                elements_set_palette_mode(ELEMENT_PALETTE_ROTATE_GRB);
+                Serial.println("🧢 Element palette mode: ROTATE_GRB");
+            } else {
+                Serial.println("❌ Unknown ELEMENT_PALETTE mode. Use NONE|RB|INV|RB_INV|GB|RG|BRG|GRB");
+            }
+            markActivity();
         // NEW CONFIGURATION COMMANDS
         } else if (command.startsWith("DISPLAY_WPM:")) {
             String value = command.substring(12);
             settings.show_wpm = (value == "ON");
             updateDisplayVisibility();
-
+            markActivity();
             
         } else if (command.startsWith("DISPLAY_TIME:")) {
             String value = command.substring(13);
             settings.show_time = (value == "ON");
             updateDisplayVisibility();
-
+            markActivity();
             
         } else if (command.startsWith("TIME_FORMAT:")) {
             String format = command.substring(12);
             settings.time_format_24h = (format == "24");
-
+            markActivity();
             
         } else if (command.startsWith("SLEEP_TIMEOUT:")) {
             int timeout = command.substring(14).toInt();
@@ -1126,6 +1488,7 @@ void handleSerialCommands() {
             } else {
                 Serial.println("❌ Invalid sleep timeout (1-60 minutes)");
             }
+            markActivity();
             
         } else if (command.startsWith("SENSITIVITY:")) {
             float sensitivity = command.substring(12).toFloat();
@@ -1135,19 +1498,87 @@ void handleSerialCommands() {
             } else {
                 Serial.println("❌ Invalid sensitivity (0.1-5.0)");
             }
+            markActivity();
+
+        } else if (command == "BRIGHTNESS?") {
+            int pct = (int)((settings.backlight_brightness * 100UL + (BACKLIGHT_BRIGHTNESS_MAX / 2)) / BACKLIGHT_BRIGHTNESS_MAX);
+            Serial.println("💡 Brightness: " + String(pct) + "% (" + String(settings.backlight_brightness) + "/255)");
+            markActivity();
+
+        } else if (command.startsWith("BRIGHTNESS:")) {
+            String value = command.substring(11);
+            value.trim();
+            bool isPercent = value.endsWith("%");
+            if (isPercent) {
+                value.remove(value.length() - 1);
+            }
+            
+            int parsed = value.length() > 0 ? value.toInt() : settings.backlight_brightness;
+            int brightness_value = settings.backlight_brightness;
+            
+            if (isPercent) {
+                parsed = constrain(parsed, 0, 100);
+                brightness_value = (int)((parsed * (long)BACKLIGHT_BRIGHTNESS_MAX + 50) / 100);
+            } else {
+                parsed = constrain(parsed, (int)BACKLIGHT_BRIGHTNESS_MIN, (int)BACKLIGHT_BRIGHTNESS_MAX);
+                brightness_value = parsed;
+            }
+            
+            settings.backlight_brightness = (uint8_t)brightness_value;
+            refreshBacklightOutput();
+            markActivity();
+            
+            int pct = (int)((settings.backlight_brightness * 100UL + (BACKLIGHT_BRIGHTNESS_MAX / 2)) / BACKLIGHT_BRIGHTNESS_MAX);
+            Serial.println("💡 Brightness set: " + String(pct) + "% (" + String(settings.backlight_brightness) + "/255)");
+            
+        } else if (command == "BRIGHTNESS_DIM_TIMEOUT?") {
+            if (settings.backlight_dim_timeout_minutes == 0) {
+                Serial.println("💡 Auto-dim timeout: OFF");
+            } else {
+                Serial.println("💡 Auto-dim timeout: " + String(settings.backlight_dim_timeout_minutes) + " minute(s)");
+            }
+            markActivity();
+            
+        } else if (command.startsWith("BRIGHTNESS_DIM_TIMEOUT:")) {
+            String value = command.substring(23);
+            value.trim();
+            uint16_t minutes = settings.backlight_dim_timeout_minutes;
+            if (value.length() == 0) {
+                minutes = BACKLIGHT_DIM_TIMEOUT_DEFAULT_MINUTES;
+            } else if (value.equalsIgnoreCase("OFF") || value.equalsIgnoreCase("DISABLE") || value.equals("0")) {
+                minutes = 0;
+            } else {
+                int parsed = value.toInt();
+                if (parsed < (int)BACKLIGHT_DIM_TIMEOUT_MIN_MINUTES) parsed = BACKLIGHT_DIM_TIMEOUT_MIN_MINUTES;
+                if (parsed > (int)BACKLIGHT_DIM_TIMEOUT_MAX_MINUTES) parsed = BACKLIGHT_DIM_TIMEOUT_MAX_MINUTES;
+                minutes = (uint16_t)parsed;
+            }
+            
+            settings.backlight_dim_timeout_minutes = minutes;
+            markActivity();
+            
+            if (minutes == 0) {
+                Serial.println("💡 Auto-dim disabled (always use saved brightness)");
+            } else {
+                Serial.println("💡 Auto-dim timeout set to " + String(minutes) + " minute(s)");
+            }
             
         } else if (command == "SAVE_SETTINGS") {
             saveSettings();
+            markActivity();
             
         } else if (command == "LOAD_SETTINGS") {
             loadSettings();
             updateDisplayVisibility();  // Apply the loaded settings immediately
+            markActivity();
             
         } else if (command == "RESET_SETTINGS") {
             resetSettings();
             updateDisplayVisibility();  // Apply the reset settings immediately
             saveSettings();  // Save defaults to EEPROM
             Serial.println("🔄 Settings reset and saved");
+            markActivity();
+        }
             
         // V2 SKIN MANAGEMENT COMMANDS (Legacy - commented out)
         /*
@@ -1168,312 +1599,6 @@ void handleSerialCommands() {
             }
         */
             
-        } else if (command == "SKIN_STATUS") {
-            Serial.printf("SKIN_CURRENT:%s\n", v2_get_current_skin_name());
-            Serial.printf("SKIN_DYNAMIC:%s\n", v2_sprite_mgr.using_dynamic_skin ? "true" : "false");
-            Serial.printf("SKIN_MEMORY:%d\n", v2_get_memory_usage());
-            Serial.printf("SKIN_SPRITES_LOADED:%d/15\n", v2_sprite_mgr.sprites_loaded);
-            
-        } else if (command == "SKIN_FREE") {
-            v2_free_current_skin();
-            sprite_manager_init(&sprite_manager);  // Refresh to compiled sprites
-            Serial.println("✅ SKIN_FREED");
-            
-        } else if (command == "SKIN_CLEAR_FS") {
-            Serial.println("🗑️ Clearing LittleFS filesystem...");
-            if (LittleFS.format()) {
-                Serial.println("✅ LittleFS cleared successfully");
-                // Re-initialize
-                LittleFS.end();
-                if (LittleFS.begin()) {
-                    Serial.println("✅ LittleFS re-initialized");
-                } else {
-                    Serial.println("⚠️ LittleFS re-initialization failed");
-                }
-            } else {
-                Serial.println("❌ LittleFS clear failed");
-            }
-            
-        } else if (command == "SKIN_LOAD_STOCK") {
-            if (v2_load_stock_skin()) {
-                Serial.println("✅ SKIN_LOADED:stock");
-                sprite_manager_init(&sprite_manager);
-            } else {
-                Serial.println("❌ SKIN_LOAD_FAILED:stock");
-            }
-            
-        } else if (command.startsWith("SKIN_EXISTS:")) {
-            String skin_name = command.substring(12);
-            if (v2_skin_exists(skin_name.c_str())) {
-                Serial.println("SKIN_EXISTS:true");
-            } else {
-                Serial.println("SKIN_EXISTS:false");
-            }
-            
-        // NEW SKIN UPLOAD PROTOCOL (V3) with proper back-pressure and CRC32
-        /*
-        // LEGACY UPLOAD HANDLER - COMMENTED OUT
-        } else if (command.startsWith("SKIN_UPLOAD_START:")) {
-            // Parse: SKIN_UPLOAD_START:skin_name:file_count
-            String params = command.substring(18);
-            int colon_pos = params.indexOf(':');
-            if (colon_pos != -1) {
-                String skin_name = params.substring(0, colon_pos);
-                String file_count_str = params.substring(colon_pos + 1);
-                int file_count = file_count_str.toInt();
-                
-                if (handleNewUploadStart(skin_name, file_count)) {
-                    Serial.printf("UPLOAD_START_ACK B64MAX=%d VER=1\n", new_upload_state.b64_max_length);
-                } else {
-                    Serial.println("ERROR:Upload start failed");
-                }
-            } else {
-                Serial.println("ERROR:Invalid SKIN_UPLOAD_START format");
-            }
-        */
-            
-        /*
-        // LEGACY UPLOAD HANDLER - COMMENTED OUT
-        } else if (command.startsWith("SKIN_FILE_START:")) {
-            // Parse: SKIN_FILE_START:filename:bin_size:bin_chunk
-            String params = command.substring(16);
-            int first_colon = params.indexOf(':');
-            int second_colon = params.indexOf(':', first_colon + 1);
-            
-            if (first_colon != -1 && second_colon != -1) {
-                String filename = params.substring(0, first_colon);
-                String bin_size_str = params.substring(first_colon + 1, second_colon);
-                String bin_chunk_str = params.substring(second_colon + 1);
-                
-                size_t bin_size = bin_size_str.toInt();
-                size_t bin_chunk = bin_chunk_str.toInt();
-                
-                if (handleNewFileStart(filename, bin_size, bin_chunk)) {
-                    Serial.println("FILE_START_ACK " + filename);
-                } else {
-                    Serial.println("ERROR:File start failed");
-                }
-            } else {
-                Serial.println("ERROR:Invalid SKIN_FILE_START format");
-            }
-        */
-            
-        /*
-        // LEGACY SFD HANDLER - COMMENTED OUT
-        } else if (command.startsWith("SFD:")) {
-            // Parse: SFD:seq:crc32_hex:base64_payload (shortened for buffer limits)
-            String params = command.substring(4);
-            int first_colon = params.indexOf(':');
-            int second_colon = params.indexOf(':', first_colon + 1);
-            
-            if (first_colon != -1 && second_colon != -1) {
-                String seq_str = params.substring(0, first_colon);
-                String crc_hex = params.substring(first_colon + 1, second_colon);
-                String base64_payload = params.substring(second_colon + 1);
-                
-                int seq = seq_str.toInt();
-                
-                if (handleNewFileData(seq, crc_hex, base64_payload)) {
-                    // Send ACK with current state
-                    Serial.printf("FILE_ACK %s seq=%d bytes=%d crc=%s\n", 
-                                new_upload_state.current_filename.c_str(),
-                                seq, 
-                                new_upload_state.received_bytes,
-                                crc_hex.c_str());
-                } else {
-                    Serial.println("ERROR:Data chunk failed");
-                }
-            } else {
-                Serial.println("ERROR:Invalid SFD format");
-            }
-            
-        } else if (command.startsWith("SKIN_FILE_END:")) {
-            // Parse: SKIN_FILE_END:filename:final_crc32_hex
-            String params = command.substring(14);
-            int colon_pos = params.indexOf(':');
-            if (colon_pos != -1) {
-                String filename = params.substring(0, colon_pos);
-                String final_crc_hex = params.substring(colon_pos + 1);
-                
-                if (handleNewFileEnd(filename, final_crc_hex)) {
-                    Serial.printf("FILE_COMPLETE %s bytes=%d crc=%s\n",
-                                filename.c_str(),
-                                new_upload_state.received_bytes,
-                                final_crc_hex.c_str());
-                } else {
-                    Serial.println("ERROR:File end failed");
-                }
-            } else {
-                Serial.println("ERROR:Invalid SKIN_FILE_END format");
-            }
-            
-        } else if (command.startsWith("SKIN_UPLOAD_COMPLETE:")) {
-            // Parse: SKIN_UPLOAD_COMPLETE:skin_name
-            String skin_name = command.substring(21);
-            if (handleNewUploadComplete(skin_name)) {
-                Serial.println("UPLOAD_COMPLETE_ACK " + skin_name);
-            } else {
-                Serial.println("ERROR:Upload complete failed");
-            }
-            
-        // V2 FILE UPLOAD COMMANDS
-        } else if (command.startsWith("FILE_CREATE_DIR:")) {
-            String dir_path = command.substring(16);
-            if (file_create_directory(dir_path)) {
-                Serial.println("✅ DIR_CREATED:" + dir_path);
-            } else {
-                Serial.println("❌ DIR_CREATE_FAILED:" + dir_path);
-            }
-            
-        } else if (command.startsWith("FILE_UPLOAD_START:")) {
-            // Parse: FILE_UPLOAD_START:path:size
-            int first_colon = command.indexOf(':', 18);
-            if (first_colon != -1) {
-                String file_path = command.substring(18, first_colon);
-                String size_str = command.substring(first_colon + 1);
-                size_t file_size = size_str.toInt();
-                
-                if (file_start_upload(file_path, file_size)) {
-                    Serial.println("FILE_READY");
-                } else {
-                    Serial.println("FILE_START_FAILED");
-                }
-            } else {
-                Serial.println("FILE_INVALID_COMMAND");
-            }
-            
-        } else if (command.startsWith("FILE_DATA:")) {
-            String base64_data = command.substring(10);
-            if (file_receive_data(base64_data)) {
-                Serial.println("FILE_ACK");
-            } else {
-                Serial.println("FILE_DATA_FAILED");
-            }
-            
-        } else if (command.startsWith("FILE_UPLOAD_END:")) {
-            String file_path = command.substring(16);
-            if (file_end_upload(file_path)) {
-                Serial.println("FILE_COMPLETE");
-            } else {
-                Serial.println("FILE_END_FAILED");
-            }
-        } else if (command == "FILE_UPLOAD_ABORT") {
-            if (file_upload_state.upload_active) {
-                file_upload_state.upload_file.close();
-                if (file_upload_state.current_path.length() > 0) {
-                    LittleFS.remove(file_upload_state.current_path);
-                }
-                file_upload_state.upload_active = false;
-                file_upload_state.current_path = "";
-                file_upload_state.expected_size = 0;
-                file_upload_state.received_bytes = 0;
-                file_upload_state.last_activity_ms = 0;
-                Serial.println("FILE_ABORTED");
-            } else {
-                Serial.println("FILE_NO_ACTIVE_UPLOAD");
-            }
-        */
-            
-        // NEW SIMPLE TRANSFER PROTOCOL (for JSON-based uploads)
-        } else if (command.startsWith("UPLOAD_START:")) {
-            // Parse: UPLOAD_START:skinname:totalchunks
-            Serial.println("🔧 DEBUG: Processing UPLOAD_START command: " + command);
-            int first_colon = command.indexOf(':', 13);
-            if (first_colon != -1) {
-                String skin_name = command.substring(13, first_colon);
-                String total_chunks_str = command.substring(first_colon + 1);
-                Serial.println("🔧 DEBUG: Parsed skin_name='" + skin_name + "', total_chunks='" + total_chunks_str + "'");
-                
-                if (simple_transfer_start_session(skin_name)) {
-                    Serial.println("SESSION_READY:" + skin_name);
-                } else {
-                    Serial.println("SESSION_FAILED:" + skin_name);
-                }
-            } else {
-                Serial.println("ERROR:Invalid UPLOAD_START format");
-            }
-            
-        } else if (command.startsWith("FILE_START:")) {
-            // Parse: FILE_START:filename:size
-            int first_colon = command.indexOf(':', 11);
-            if (first_colon != -1) {
-                String filename = command.substring(11, first_colon);
-                String size_str = command.substring(first_colon + 1);
-                size_t file_size = size_str.toInt();
-                
-                if (simple_transfer_start_file(filename, file_size)) {
-                    Serial.println("READY:" + filename);
-                } else {
-                    Serial.println("FILE_FAILED:" + filename);
-                }
-            } else {
-                Serial.println("ERROR:Invalid FILE_START format");
-            }
-            
-        } else if (command.startsWith("CHUNK:")) {
-            // Parse: CHUNK:seq:base64_data
-            int first_colon = command.indexOf(':', 6);
-            if (first_colon != -1) {
-                String seq_str = command.substring(6, first_colon);
-                String base64_data = command.substring(first_colon + 1);
-                int sequence = seq_str.toInt();
-                
-                if (simple_transfer_receive_chunk(sequence, base64_data)) {
-                    Serial.println("ACK:" + String(sequence));
-                } else {
-                    Serial.println("CHUNK_FAILED:" + String(sequence));
-                }
-            } else {
-                Serial.println("ERROR:Invalid CHUNK format");
-            }
-            
-        } else if (command.startsWith("FILE_END:")) {
-            // Parse: FILE_END:filename
-            String filename = command.substring(9);
-            if (simple_transfer_end_file(filename)) {
-                Serial.println("COMPLETE:" + filename);
-            } else {
-                Serial.println("FILE_END_FAILED:" + filename);
-            }
-            
-        } else if (command.startsWith("UPLOAD_END:")) {
-            // Parse: UPLOAD_END:skinname
-            String skin_name = command.substring(11);
-            if (simple_transfer_end_session(skin_name)) {
-                Serial.println("SESSION_COMPLETE:" + skin_name);
-            } else {
-                Serial.println("SESSION_FAILED:" + skin_name);
-            }
-            
-        } else if (command.startsWith("SKIN_LOAD:")) {
-            // Parse: SKIN_LOAD:skinname
-            String skin_name = command.substring(10);
-            Serial.println("🔧 DEBUG: SKIN_LOAD command for: '" + skin_name + "'");
-            
-            if (simple_transfer_load_skin(skin_name)) {
-                Serial.println("✅ SKIN_LOADED:" + skin_name);
-                // Refresh current sprites in sprite manager  
-                sprite_manager_init(&sprite_manager);
-                Serial.println("🔧 DEBUG: Sprite manager refreshed");
-            } else {
-                Serial.println("❌ SKIN_LOAD_FAILED:" + skin_name);
-            }
-            
-        } else if (command == "SKIN_LIST") {
-            // List all available uploaded skins
-            simple_transfer_list_skins();
-            
-        } else if (command.startsWith("DEBUG_FILES:")) {
-            // Debug command to list files in a directory
-            String path = command.substring(12);
-            if (path.length() == 0) path = "/skins";
-            debug_list_files(path);
-            
-        } else if (command.startsWith("DEBUG_SPRITE:")) {
-            // Debug command to examine a specific sprite file
-            String filepath = command.substring(13);
-            debug_examine_sprite(filepath);
-        }
     }
 }
 
@@ -1484,6 +1609,7 @@ void sprite_manager_init(sprite_manager_t* manager) {
     manager->current_sprites[LAYER_FACE] = v2_get_sprite(SPRITE_STOCK_FACE);
     manager->current_sprites[LAYER_TABLE] = v2_get_sprite(SPRITE_TABLE1);
     manager->current_sprites[LAYER_PAWS] = v2_get_sprite(SPRITE_TWOPAWSUP);  // Default paws up
+    manager->current_sprites[LAYER_ATTIRE] = NULL;
     manager->current_sprites[LAYER_EFFECTS] = NULL;
     
     manager->current_state = ANIM_STATE_IDLE_STAGE1;
@@ -1827,10 +1953,13 @@ void sprite_render_layers(sprite_manager_t* manager, lv_obj_t* canvas, uint32_t 
         if (sprite) {
             // Draw sprite at origin (0,0) - canvas will be zoomed to 4x size
             // Using single draw call per sprite to minimize operations
-            lv_canvas_draw_img(canvas, 0, 0, sprite, &img_dsc);
+            const lv_img_dsc_t* toDraw = maybeSwapSpriteForLayer(layer, sprite);
+            lv_canvas_draw_img(canvas, 0, 0, toDraw, &img_dsc);
         }
     }
 }
+
+// (test helper removed)
 
 // Helper function to get state name for debugging
 const char* get_state_name(animation_state_t state) {
@@ -1848,765 +1977,12 @@ const char* get_state_name(animation_state_t state) {
 }
 
 // Skin Upload Handler Functions
-struct SkinUploadSession {
-    String skin_name;
-    String current_skin_dir;
-    int total_files;
-    int files_received;
-    bool upload_active;
-    uint32_t last_activity;
-} skin_upload_session;
-
-// SECURITY: Base64 normalization function
-bool b64_normalize(String& s) {
-    // Strip ASCII whitespace only
-    String normalized = "";
-    for (int i = 0; i < s.length(); i++) {
-        char c = s[i];
-        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') {
-            normalized += c;
-        }
-    }
-    
-    // Accept base64url: convert -/_ to +//
-    normalized.replace('-', '+');
-    normalized.replace('_', '/');
-    
-    // Pad with '=' until len % 4 == 0 (if ≤2 pads needed)
-    while (normalized.length() % 4 != 0 && (normalized.length() % 4) <= 2) {
-        normalized += '=';
-    }
-    
-    // Validate alphabet after url-safe translation
-    for (int i = 0; i < normalized.length(); i++) {
-        char c = normalized[i];
-        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || 
-              (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=')) {
-            Serial.println("🔒 SECURITY: Invalid base64 character after normalization: " + String((int)c));
-            return false;
-        }
-    }
-    
-    // Final length check
-    if (normalized.length() % 4 != 0) {
-        Serial.println("🔒 SECURITY: Base64 still not aligned after normalization: " + String(normalized.length()));
-        return false;
-    }
-    
-    s = normalized;
-    return true;
-}
-
-// Base64 decoding functions
-// SECURITY: Safe base64 decoder with bounded memory usage and normalization
-int base64_decode_safe(const char* input, size_t input_len, uint8_t* output, size_t max_output_len, size_t* actual_output_len) {
-    *actual_output_len = 0;
-    
-    // Security: Check input size limit
-    const size_t MAX_INPUT_SIZE = 1024; // Maximum 1KB input
-    if (input_len > MAX_INPUT_SIZE) {
-        Serial.println("🔒 SECURITY: Base64 input too large: " + String(input_len));
-        return -1;
-    }
-    
-    if (input_len == 0) return 0; // Empty input
-    
-    // Normalize input string (handle base64url, padding, whitespace)
-    String normalized_input = String(input);
-    if (!b64_normalize(normalized_input)) {
-        Serial.println("🔒 SECURITY: Base64 normalization failed");
-        return -1;
-    }
-    
-    // Update input and length after normalization
-    const char* norm_input = normalized_input.c_str();
-    size_t norm_len = normalized_input.length();
-    
-    if (norm_len % 4 != 0) {
-        Serial.println("🔒 SECURITY: Invalid base64 length after normalization: " + String(norm_len));
-        return -1;
-    }
-    
-    // Calculate expected output size using normalized length
-    size_t expected_output = (norm_len * 3) / 4;
-    if (expected_output > max_output_len) {
-        Serial.println("🔒 SECURITY: Output buffer too small");
-        return -1;
-    }
-    
-    // Decode in place without String allocations
-    size_t output_pos = 0;
-    
-    for (size_t i = 0; i < norm_len; i += 4) {
-        uint32_t temp = 0;
-        int padding_count = 0;
-        
-        // Process 4 input characters
-        for (int j = 0; j < 4; j++) {
-            char c = norm_input[i + j];
-            int val = 0;
-            
-            if (c >= 'A' && c <= 'Z') val = c - 'A';
-            else if (c >= 'a' && c <= 'z') val = c - 'a' + 26;
-            else if (c >= '0' && c <= '9') val = c - '0' + 52;
-            else if (c == '+') val = 62;
-            else if (c == '/') val = 63;
-            else if (c == '=') {
-                val = 0;
-                padding_count++;
-            } else {
-                Serial.println("🔒 SECURITY: Invalid base64 character: " + String((int)c));
-                return -1;
-            }
-            
-            temp = (temp << 6) | val;
-        }
-        
-        // Write output bytes (accounting for padding)
-        if (padding_count < 3 && output_pos < max_output_len) {
-            output[output_pos++] = (temp >> 16) & 0xFF;
-        }
-        if (padding_count < 2 && output_pos < max_output_len) {
-            output[output_pos++] = (temp >> 8) & 0xFF;
-        }
-        if (padding_count < 1 && output_pos < max_output_len) {
-            output[output_pos++] = temp & 0xFF;
-        }
-    }
-    
-    *actual_output_len = output_pos;
-    return 0; // Success
-}
-
-// Legacy wrapper for compatibility (DEPRECATED - should be replaced)
-String base64_decode(String input) {
-    Serial.println("⚠️ WARNING: Using deprecated base64_decode - should use base64_decode_safe");
-    
-    // Security: Limit input size
-    if (input.length() > 512) {
-        Serial.println("🔒 SECURITY: Base64 input too large for legacy function");
-        return "";
-    }
-    
-    uint8_t buffer[384]; // Max output for 512 input chars
-    size_t output_len = 0;
-    
-    int result = base64_decode_safe(input.c_str(), input.length(), buffer, sizeof(buffer), &output_len);
-    if (result != 0) {
-        return ""; // Error
-    }
-    
-    // Convert to String (unsafe but needed for compatibility)
-    String result_str = "";
-    result_str.reserve(output_len);
-    for (size_t i = 0; i < output_len; i++) {
-        result_str += (char)buffer[i];
-    }
-    
-    return result_str;
-}
-
-bool handleSkinUploadStart(String skin_name, int total_files) {
-    Serial.println("🔧 DEBUG: handleSkinUploadStart called with skin_name=" + skin_name + ", total_files=" + String(total_files));
-    
-    // SECURITY: Validate inputs
-    if (!isValidName(skin_name)) {
-        Serial.println("ERROR:Invalid skin name");
-        return false;
-    }
-    
-    if (!isValidFileCount(total_files)) {
-        Serial.println("ERROR:Invalid file count");
-        return false;
-    }
-    
-    // Set upload coordination flag
-    upload_in_progress = true;
-    
-    // Initialize upload session
-    skin_upload_session.skin_name = skin_name;
-    skin_upload_session.current_skin_dir = "/skins/" + skin_name;
-    skin_upload_session.total_files = total_files;
-    skin_upload_session.files_received = 0;
-    skin_upload_session.upload_active = true;
-    skin_upload_session.last_activity = millis();
-    
-    // Create skin directory
-    if (!LittleFS.exists("/skins")) {
-        if (!LittleFS.mkdir("/skins")) {
-            Serial.println("ERROR:Failed to create /skins directory");
-            return false;
-        }
-    }
-    
-    // Remove existing skin directory if it exists
-    if (LittleFS.exists(skin_upload_session.current_skin_dir)) {
-        Serial.println("🗑️ Removing existing skin: " + skin_name);
-        // Remove all files in the directory first
-        fs::File dir = LittleFS.open(skin_upload_session.current_skin_dir);
-        if (dir) {
-            fs::File file = dir.openNextFile();
-            while (file) {
-                String file_path = skin_upload_session.current_skin_dir + "/" + file.name();
-                file.close();
-                LittleFS.remove(file_path);
-                file = dir.openNextFile();
-            }
-            dir.close();
-        }
-        LittleFS.rmdir(skin_upload_session.current_skin_dir);
-    }
-    
-    // Create new skin directory
-    if (!LittleFS.mkdir(skin_upload_session.current_skin_dir)) {
-        Serial.println("ERROR:Failed to create skin directory: " + skin_upload_session.current_skin_dir);
-        return false;
-    }
-    
-    // Create sprites subdirectory
-    String sprites_dir = skin_upload_session.current_skin_dir + "/sprites";
-    if (!LittleFS.mkdir(sprites_dir)) {
-        Serial.println("ERROR:Failed to create sprites directory");
-        return false;
-    }
-    
-    Serial.println("📁 Created skin directory: " + skin_upload_session.current_skin_dir);
-    Serial.println("🚀 Ready to receive " + String(total_files) + " files for skin: " + skin_name);
-    Serial.println("✅ Skin upload session started for: " + skin_name);
-    
-    return true;
-}
-
-bool handleSkinFileStart(String filename, size_t file_size) {
-    Serial.println("🔧 DEBUG: handleSkinFileStart called with filename=" + filename + ", size=" + String(file_size));
-    
-    if (!skin_upload_session.upload_active) {
-        Serial.println("ERROR:No active upload session");
-        return false;
-    }
-    
-    // SECURITY: Validate inputs
-    if (!isValidName(filename)) {
-        Serial.println("ERROR:Invalid filename");
-        return false;
-    }
-    
-    if (!isValidFileSize(file_size)) {
-        Serial.println("ERROR:Invalid file size");
-        return false;
-    }
-    
-    // Create full file path
-    String sprites_dir = skin_upload_session.current_skin_dir + "/sprites";
-    String file_path = sprites_dir + "/" + filename;
-    
-    // Initialize file upload state
-    file_upload_state.current_path = file_path;
-    file_upload_state.expected_size = file_size;
-    file_upload_state.received_bytes = 0;
-    file_upload_state.electron_progress_bytes = 0;
-    file_upload_state.upload_active = true;
-    file_upload_state.last_activity_ms = millis();
-    
-    // Create and open file for writing
-    file_upload_state.upload_file = LittleFS.open(file_path, FILE_WRITE);
-    if (!file_upload_state.upload_file) {
-        Serial.println("ERROR:Failed to create file: " + file_path);
-        return false;
-    }
-    
-    skin_upload_session.last_activity = millis();
-    Serial.println("📝 Ready to receive file: " + filename + " (" + String(file_size) + " bytes)");
-    
-    return true;
-}
-
-size_t handleSkinFileData(String base64_data) {
-    Serial.println("🔧 DEBUG: handleSkinFileData called with " + String(base64_data.length()) + " chars of base64 data");
-    
-    if (!file_upload_state.upload_active || !file_upload_state.upload_file) {
-        Serial.println("ERROR:No active file upload");
-        return 0;
-    }
-    
-    // SECURITY: Validate chunk size
-    const size_t MAX_CHUNK_SIZE = 1024; // Maximum 1KB base64 chunk
-    if (base64_data.length() > MAX_CHUNK_SIZE) {
-        Serial.println("🔒 SECURITY: Base64 chunk too large: " + String(base64_data.length()));
-        return 0;
-    }
-    
-    // Decode base64 data with normalization
-    Serial.println("🔧 DEBUG: Decoding " + String(base64_data.length()) + " chars of base64...");
-    
-    // Use safe decoder with normalization
-    uint8_t decoded_buffer[768]; // Max for 1024 base64 chars: (1024/4)*3 = 768 bytes
-    size_t decoded_len = 0;
-    
-    int decode_result = base64_decode_safe(base64_data.c_str(), base64_data.length(), 
-                                         decoded_buffer, sizeof(decoded_buffer), &decoded_len);
-    
-    if (decode_result != 0) {
-        Serial.println("ERROR:Base64 decode failed");
-        return 0;
-    }
-    
-    Serial.println("🔧 DEBUG: Decoded to " + String(decoded_len) + " bytes");
-    
-    // Calculate original chunk size (before base64 decoding)
-    // Base64 encoding: 4 chars = 3 bytes, so reverse that calculation
-    size_t original_chunk_size = (base64_data.length() * 3) / 4;
-    
-    // Handle empty chunks (padding-only or end-of-file)
-    if (decoded_len == 0) {
-        Serial.println("🔧 DEBUG: Empty decoded chunk (likely padding), skipping write");
-        // Update Electron's progress counter even for empty chunks
-        file_upload_state.electron_progress_bytes += original_chunk_size;
-        Serial.println("🔧 DEBUG: Updated electron progress to " + String(file_upload_state.electron_progress_bytes) + " bytes");
-        return original_chunk_size; // Return original chunk size for ACK
-    }
-    
-    // Write decoded data to file
-    Serial.println("🔧 DEBUG: Writing " + String(decoded_len) + " bytes to file...");
-    size_t bytes_written = file_upload_state.upload_file.write(decoded_buffer, decoded_len);
-    Serial.println("🔧 DEBUG: Actually wrote " + String(bytes_written) + " bytes");
-    if (bytes_written != decoded_len) {
-        Serial.println("ERROR:Failed to write all data to file");
-        return 0;
-    }
-    
-    file_upload_state.received_bytes += bytes_written;
-    file_upload_state.electron_progress_bytes += original_chunk_size;
-    file_upload_state.last_activity_ms = millis();
-    skin_upload_session.last_activity = millis();
-    
-    // Debug: Show progress occasionally
-    static uint32_t last_progress_ms = 0;
-    if (millis() - last_progress_ms > 1000) { // Every second
-        float progress = (float)file_upload_state.received_bytes / file_upload_state.expected_size * 100.0;
-        Serial.printf("📊 File progress: %.1f%% (%d/%d bytes)\n", 
-                     progress, file_upload_state.received_bytes, file_upload_state.expected_size);
-        last_progress_ms = millis();
-    }
-    
-    Serial.println("🔧 DEBUG: handleSkinFileData returning " + String(original_chunk_size) + " bytes (original chunk size)");
-    return original_chunk_size;
-}
-
-bool handleSkinFileEnd(String filename, String checksum) {
-    Serial.println("🔧 DEBUG: handleSkinFileEnd called with filename=" + filename + ", checksum=" + checksum);
-    
-    if (!file_upload_state.upload_active || !file_upload_state.upload_file) {
-        Serial.println("ERROR:No active file upload");
-        return false;
-    }
-    
-    // Close the file
-    file_upload_state.upload_file.close();
-    
-    // Debug: Show both counters
-    Serial.printf("🔧 DEBUG: File completed - Actual bytes written: %d, Electron progress: %d, Expected: %d\n", 
-                 file_upload_state.received_bytes, file_upload_state.electron_progress_bytes, file_upload_state.expected_size);
-    
-    // Verify file size (use received_bytes vs expected_size, accounting for padding)
-    // Note: expected_size should match actual file size, electron_progress_bytes includes padding
-    if (file_upload_state.received_bytes != file_upload_state.expected_size) {
-        Serial.printf("ERROR:File size mismatch. Expected: %d, Received: %d\n", 
-                     file_upload_state.expected_size, file_upload_state.received_bytes);
-        LittleFS.remove(file_upload_state.current_path);
-        return false;
-    }
-    
-    // TODO: Implement checksum verification if needed
-    // For now, we'll trust the size check and successful write
-    
-    // Reset file upload state
-    file_upload_state.upload_active = false;
-    skin_upload_session.files_received++;
-    
-    Serial.println("✅ File completed: " + filename + " (" + String(file_upload_state.received_bytes) + " bytes)");
-    Serial.printf("📈 Files received: %d/%d\n", skin_upload_session.files_received, skin_upload_session.total_files);
-    
-    return true;
-}
-
-bool handleSkinUploadComplete(String skin_name) {
-    Serial.println("🔧 DEBUG: handleSkinUploadComplete called with skin_name=" + skin_name);
-    
-    if (!skin_upload_session.upload_active) {
-        Serial.println("ERROR:No active upload session");
-        upload_in_progress = false; // Clear upload flag even on error
-        return false;
-    }
-    
-    // Verify all files were received
-    if (skin_upload_session.files_received != skin_upload_session.total_files) {
-        Serial.printf("ERROR:Incomplete upload. Expected %d files, received %d\n", 
-                     skin_upload_session.total_files, skin_upload_session.files_received);
-        return false;
-    }
-    
-    // Create manifest.json for the skin
-    String manifest_path = skin_upload_session.current_skin_dir + "/manifest.json";
-    fs::File manifest_file = LittleFS.open(manifest_path, FILE_WRITE);
-    if (manifest_file) {
-        manifest_file.println("{");
-        manifest_file.println("  \"name\": \"" + skin_name + "\",");
-        manifest_file.println("  \"type\": \"uploaded\",");
-        manifest_file.println("  \"version\": \"1.0\",");
-        manifest_file.println("  \"sprites\": " + String(skin_upload_session.files_received) + ",");
-        manifest_file.println("  \"created\": \"" + String(millis()) + "\"");
-        manifest_file.println("}");
-        manifest_file.close();
-        
-        Serial.println("📄 Created manifest: " + manifest_path);
-    } else {
-        Serial.println("⚠️ Failed to create manifest file");
-    }
-    
-    // Reset upload session and coordination flag
-    skin_upload_session.upload_active = false;
-    upload_in_progress = false;  // Resume animations
-    
-    Serial.println("🎉 Skin upload completed successfully: " + skin_name);
-    Serial.printf("📊 Total files: %d, Total size: ~%d KB\n", 
-                 skin_upload_session.files_received, 
-                 skin_upload_session.files_received * 12); // Estimate ~12KB per sprite
-    Serial.println("🎮 Animations resumed");
-    
-    return true;
-}
-
-// NEW PROTOCOL HANDLERS (V3)
-
-bool handleNewUploadStart(String skin_name, int file_count) {
-    Serial.printf("🚀 New upload protocol: Starting upload of skin '%s' with %d files\n", 
-                  skin_name.c_str(), file_count);
-    
-    // Security validation
-    if (!isValidName(skin_name) || !isValidFileCount(file_count)) {
-        return false;
-    }
-    
-    // Set upload coordination flag
-    upload_in_progress = true;
-    
-    // Initialize new upload state
-    new_upload_state.reset();
-    new_upload_state.upload_active = true;
-    new_upload_state.skin_name = skin_name;
-    new_upload_state.total_files = file_count;
-    new_upload_state.files_received = 0;
-    
-    // Create skin directory structure
-    String skin_dir = "/skins/" + skin_name;
-    
-    // Remove existing skin if present
-    if (LittleFS.exists(skin_dir)) {
-        Serial.println("🗑️ Removing existing skin directory");
-        // TODO: Implement recursive directory removal
-    }
-    
-    // Create directories
-    if (!LittleFS.mkdir("/skins")) {
-        Serial.println("📁 /skins directory already exists or created");
-    }
-    
-    if (!LittleFS.mkdir(skin_dir)) {
-        Serial.println("❌ Failed to create skin directory");
-        new_upload_state.reset();
-        upload_in_progress = false;
-        return false;
-    }
-    
-    if (!LittleFS.mkdir(skin_dir + "/sprites")) {
-        Serial.println("❌ Failed to create sprites directory");
-        new_upload_state.reset();
-        upload_in_progress = false;
-        return false;
-    }
-    
-    Serial.printf("✅ Upload session started: B64MAX=%d, BIN_CHUNK=%d\n", 
-                  new_upload_state.b64_max_length, new_upload_state.bin_chunk_size);
-    
-    return true;
-}
-
-bool handleNewFileStart(String filename, size_t bin_size, size_t bin_chunk) {
-    Serial.printf("📝 Starting file: %s (size: %d, chunk: %d)\n", 
-                  filename.c_str(), bin_size, bin_chunk);
-    
-    if (!new_upload_state.upload_active) {
-        Serial.println("❌ No active upload session");
-        return false;
-    }
-    
-    // Security validation
-    if (!isValidName(filename) || !isValidFileSize(bin_size)) {
-        return false;
-    }
-    
-    // Validate chunk size matches our settings
-    if (bin_chunk != new_upload_state.bin_chunk_size) {
-        Serial.printf("❌ Chunk size mismatch: expected %d, got %d\n", 
-                      new_upload_state.bin_chunk_size, bin_chunk);
-        return false;
-    }
-    
-    // Close any previous file
-    if (new_upload_state.current_file) {
-        new_upload_state.current_file.close();
-    }
-    
-    // Create file path
-    String file_path = "/skins/" + new_upload_state.skin_name + "/sprites/" + filename;
-    
-    // Open file for writing
-    new_upload_state.current_file = LittleFS.open(file_path, FILE_WRITE);
-    if (!new_upload_state.current_file) {
-        Serial.println("❌ Failed to create file");
-        return false;
-    }
-    
-    // Initialize file state
-    new_upload_state.current_filename = filename;
-    new_upload_state.expected_file_size = bin_size;
-    new_upload_state.received_bytes = 0;
-    new_upload_state.expected_seq = 0;
-    new_upload_state.file_crc = CRC32::init();
-    new_upload_state.last_activity_ms = millis();
-    
-    return true;
-}
-
-bool handleNewFileData(int seq, String crc_hex, String base64_payload) {
-    if (!new_upload_state.upload_active || !new_upload_state.current_file) {
-        Serial.println("❌ No active file upload");
-        return false;
-    }
-    
-    // Validate sequence number
-    if (seq != new_upload_state.expected_seq) {
-        Serial.printf("❌ Sequence mismatch: expected %d, got %d\n", 
-                      new_upload_state.expected_seq, seq);
-        return false;
-    }
-    
-    // Validate Base64 length
-    if (base64_payload.length() != new_upload_state.b64_max_length) {
-        Serial.printf("❌ Base64 length mismatch: expected %d, got %d\n", 
-                      new_upload_state.b64_max_length, base64_payload.length());
-        return false;
-    }
-    
-    // Decode Base64
-    uint8_t decoded_buffer[new_upload_state.bin_chunk_size + 10]; // Extra space for safety
-    size_t decoded_len = 0;
-    
-    int decode_result = base64_decode_safe(base64_payload.c_str(), base64_payload.length(),
-                                         decoded_buffer, sizeof(decoded_buffer), &decoded_len);
-    
-    if (decode_result != 0 || decoded_len == 0) {
-        Serial.println("❌ Base64 decode failed");
-        return false;
-    }
-    
-    // Verify CRC32 of decoded chunk
-    uint32_t calculated_crc = CRC32::of(decoded_buffer, decoded_len);
-    uint32_t expected_crc = strtoul(crc_hex.c_str(), NULL, 16);
-    
-    if (calculated_crc != expected_crc) {
-        Serial.printf("❌ CRC32 mismatch: expected %08x, got %08x\n", 
-                      expected_crc, calculated_crc);
-        return false;
-    }
-    
-    // Write decoded data to file
-    size_t bytes_written = new_upload_state.current_file.write(decoded_buffer, decoded_len);
-    if (bytes_written != decoded_len) {
-        Serial.println("❌ File write failed");
-        return false;
-    }
-    
-    // Update file state
-    new_upload_state.received_bytes += bytes_written;
-    new_upload_state.expected_seq++;
-    CRC32::update(new_upload_state.file_crc, decoded_buffer, decoded_len);
-    new_upload_state.last_activity_ms = millis();
-    
-    // Telemetry for first 3 chunks
-    if (seq < 3) {
-        Serial.printf("📊 Chunk %d: %d bytes decoded, CRC32 %08x, total %d bytes\n",
-                      seq, decoded_len, calculated_crc, new_upload_state.received_bytes);
-    }
-    
-    return true;
-}
-
-bool handleNewFileEnd(String filename, String final_crc_hex) {
-    if (!new_upload_state.upload_active || !new_upload_state.current_file) {
-        Serial.println("❌ No active file upload");
-        return false;
-    }
-    
-    // Verify filename matches
-    if (filename != new_upload_state.current_filename) {
-        Serial.println("❌ Filename mismatch in file end");
-        return false;
-    }
-    
-    // Close file
-    new_upload_state.current_file.close();
-    
-    // Verify file size
-    if (new_upload_state.received_bytes != new_upload_state.expected_file_size) {
-        Serial.printf("❌ File size mismatch: expected %d, got %d\n",
-                      new_upload_state.expected_file_size, new_upload_state.received_bytes);
-        return false;
-    }
-    
-    // Verify final CRC32
-    uint32_t calculated_crc = CRC32::final(new_upload_state.file_crc);
-    uint32_t expected_crc = strtoul(final_crc_hex.c_str(), NULL, 16);
-    
-    if (calculated_crc != expected_crc) {
-        Serial.printf("❌ Final CRC32 mismatch: expected %08x, got %08x\n",
-                      expected_crc, calculated_crc);
-        return false;
-    }
-    
-    Serial.printf("✅ File completed: %s (%d bytes, CRC32 %08x)\n",
-                  filename.c_str(), new_upload_state.received_bytes, calculated_crc);
-    
-    // Update session state
-    new_upload_state.files_received++;
-    new_upload_state.current_filename = "";
-    new_upload_state.expected_file_size = 0;
-    new_upload_state.received_bytes = 0;
-    new_upload_state.expected_seq = 0;
-    
-    return true;
-}
-
-bool handleNewUploadComplete(String skin_name) {
-    if (!new_upload_state.upload_active) {
-        Serial.println("❌ No active upload session");
-        upload_in_progress = false;
-        return false;
-    }
-    
-    // Verify skin name matches
-    if (skin_name != new_upload_state.skin_name) {
-        Serial.println("❌ Skin name mismatch in upload complete");
-        return false;
-    }
-    
-    // Verify all files received
-    if (new_upload_state.files_received != new_upload_state.total_files) {
-        Serial.printf("❌ Incomplete upload: %d/%d files\n",
-                      new_upload_state.files_received, new_upload_state.total_files);
-        return false;
-    }
-    
-    // Create manifest.json
-    String manifest_path = "/skins/" + skin_name + "/manifest.json";
-    fs::File manifest = LittleFS.open(manifest_path, FILE_WRITE);
-    if (manifest) {
-        manifest.println("{");
-        manifest.println("  \"name\": \"" + skin_name + "\",");
-        manifest.println("  \"type\": \"uploaded_v3\",");
-        manifest.println("  \"version\": \"1.0\",");
-        manifest.println("  \"sprites\": " + String(new_upload_state.files_received) + ",");
-        manifest.println("  \"created\": \"" + String(millis()) + "\",");
-        manifest.println("  \"protocol\": \"v3_crc32\"");
-        manifest.println("}");
-        manifest.close();
-    }
-    
-    Serial.printf("🎉 Upload completed successfully: %s (%d files)\n",
-                  skin_name.c_str(), new_upload_state.files_received);
-    
-    // Reset state
-    new_upload_state.reset();
-    upload_in_progress = false;
-    
-    return true;
-}
-
-void checkNewUploadTimeout() {
-    const uint32_t TIMEOUT_MS = 15000; // 15 seconds per specification
-    
-    if (new_upload_state.upload_active && 
-        millis() - new_upload_state.last_activity_ms > TIMEOUT_MS) {
-        
-        Serial.println("⚠️ New protocol upload timeout - cleaning up");
-        
-        // Close any open file
-        if (new_upload_state.current_file) {
-            new_upload_state.current_file.close();
-        }
-        
-        // Remove partial files and directories if needed
-        String skin_dir = "/skins/" + new_upload_state.skin_name;
-        if (LittleFS.exists(skin_dir)) {
-            // TODO: Implement recursive directory removal
-            Serial.println("🗑️ Removing partial skin directory");
-        }
-        
-        // Reset state
-        new_upload_state.reset();
-        upload_in_progress = false;
-        
-        Serial.println("ERROR:Upload timeout - state reset");
-        Serial.println("🎮 Animations resumed after new protocol timeout");
-    }
-}
-
-void checkUploadTimeout() {
-    const uint32_t UPLOAD_TIMEOUT_MS = 30000; // 30 seconds
-    
-    if (skin_upload_session.upload_active && 
-        millis() - skin_upload_session.last_activity > UPLOAD_TIMEOUT_MS) {
-        
-        Serial.println("⚠️ Upload session timeout - cleaning up");
-        
-        // Close any open file
-        if (file_upload_state.upload_file) {
-            file_upload_state.upload_file.close();
-        }
-        
-        // Remove partial skin directory
-        if (LittleFS.exists(skin_upload_session.current_skin_dir)) {
-            Serial.println("🗑️ Removing partial skin: " + skin_upload_session.skin_name);
-            // Remove all files in the directory
-            fs::File dir = LittleFS.open(skin_upload_session.current_skin_dir);
-            if (dir) {
-                fs::File file = dir.openNextFile();
-                while (file) {
-                    String file_path = skin_upload_session.current_skin_dir + "/" + file.name();
-                    file.close();
-                    LittleFS.remove(file_path);
-                    file = dir.openNextFile();
-                }
-                dir.close();
-            }
-            LittleFS.rmdir(skin_upload_session.current_skin_dir);
-        }
-        
-        // Reset states and coordination flag
-        skin_upload_session.upload_active = false;
-        file_upload_state.upload_active = false;
-        upload_in_progress = false;  // Resume animations
-        
-        Serial.println("ERROR:Upload timeout - partial files cleaned up");
-        Serial.println("🎮 Animations resumed after timeout");
-    }
-}
+// Legacy upload handlers removed in V2 cleanup.
 
 void setup() {
     // Initialize serial with larger buffer for upload protocol
-    Serial.setRxBufferSize(1024);  // Increase RX buffer size if supported
-    Serial.begin(115200);
+    Serial.setRxBufferSize(4096);  // Larger RX buffer for big Base64 frames
+    Serial.begin(921600);
     Serial.println("🐱 Bongo Cat with Sprites Starting...");
     
     // Initialize EEPROM for settings persistence
@@ -2623,7 +1999,12 @@ void setup() {
     v2_sprite_loader_init();
     
     tft.init();
+    tft.setSwapBytes(false);  // Panel requires no byte swap
     tft.setRotation(0);
+    
+    initBacklightControl();
+    applyBacklightBrightness(settings.backlight_brightness);
+    
     tft.fillScreen(TFT_WHITE);  // White background
     
     lv_init();
@@ -2641,19 +2022,20 @@ void setup() {
     // Initialize sprite manager
     sprite_manager_init(&sprite_manager);
     
+    // Permanent image byte-swap for core cat layers (body, face, paws, table, effects)
+    g_layerSwap[LAYER_BODY] = true;
+    g_layerSwap[LAYER_FACE] = true;
+    g_layerSwap[LAYER_PAWS] = true;
+    g_layerSwap[LAYER_TABLE] = true;
+    g_layerSwap[LAYER_ATTIRE] = false;  // attire assets render correctly without byte swap
+    g_layerSwap[LAYER_EFFECTS] = true;
+    elements_set_invert(false);
+    elements_set_palette_mode(ELEMENT_PALETTE_NONE);
+
     createBongoCat();
     
     // Apply loaded settings to display visibility now that UI is created
     updateDisplayVisibility();
-    
-    // Initialize simple transfer state
-    simple_transfer_state.session_active = false;
-    simple_transfer_state.file_active = false;
-    simple_transfer_state.current_skin_name = "";
-    simple_transfer_state.current_filename = "";
-    simple_transfer_state.expected_size = 0;
-    simple_transfer_state.received_bytes = 0;
-    simple_transfer_state.last_activity_ms = 0;
     
     Serial.println("✅ Bongo Cat Ready!");
 }
@@ -2683,6 +2065,8 @@ void createBongoCat() {
     lv_label_set_text(wpm_label, "WPM: 0");
     lv_obj_set_style_text_font(wpm_label, &lv_font_unscii_16, 0);
     lv_obj_set_style_text_color(wpm_label, lv_color_black(), 0);
+    lv_label_set_long_mode(wpm_label, LV_LABEL_LONG_CLIP);
+    lv_obj_set_width(wpm_label, 110);
     lv_obj_align(wpm_label, LV_ALIGN_TOP_LEFT, 5, 5);
     
     // Create time label (top right) - bigger pixelated font
@@ -2690,7 +2074,11 @@ void createBongoCat() {
     lv_label_set_text(time_label, "00:00");
     lv_obj_set_style_text_font(time_label, &lv_font_unscii_16, 0);
     lv_obj_set_style_text_color(time_label, lv_color_black(), 0);
+    lv_label_set_long_mode(time_label, LV_LABEL_LONG_CLIP);
+    lv_obj_set_width(time_label, 90);
+    lv_obj_set_style_text_align(time_label, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_align(time_label, LV_ALIGN_TOP_RIGHT, -5, 5);
+    updateTimeDisplay();
     
     // Initialize dynamic stats system with LHM-optimized configuration
     configureDynamicStats("cpu,cpu_temp,memory,gpu,gpu_temp");
@@ -2699,650 +2087,12 @@ void createBongoCat() {
     sprite_render_layers(&sprite_manager, cat_canvas, millis());
 }
 
-// V2 File Upload Functions
-bool file_create_directory(String dir_path) {
-    Serial.printf("📁 Creating directory: %s\n", dir_path.c_str());
-    
-    // Split path and create directories recursively
-    String path = dir_path;
-    if (!path.startsWith("/")) path = "/" + path;
-    
-    // Create each directory level
-    int start = 1; // Skip initial "/"
-    while (start < path.length()) {
-        int next_slash = path.indexOf('/', start);
-        if (next_slash == -1) next_slash = path.length();
-        
-        String partial_path = path.substring(0, next_slash);
-        if (!LittleFS.exists(partial_path)) {
-            if (!LittleFS.mkdir(partial_path)) {
-                Serial.printf("❌ Failed to create: %s\n", partial_path.c_str());
-                return false;
-            }
-            Serial.printf("✅ Created: %s\n", partial_path.c_str());
-        }
-        
-        start = next_slash + 1;
-    }
-    
-    return true;
-}
-
-bool file_start_upload(String file_path, size_t file_size) {
-    Serial.printf("📤 Starting upload: %s (%d bytes)\n", file_path.c_str(), file_size);
-    Serial.printf("💾 LittleFS Free: %d bytes\n", LittleFS.totalBytes() - LittleFS.usedBytes());
-    Serial.printf("🧠 Free heap: %d bytes\n", ESP.getFreeHeap());
-    
-    if (file_upload_state.upload_active) {
-        Serial.println("❌ Upload already in progress");
-        return false;
-    }
-    
-    // Ensure path starts with "/"
-    if (!file_path.startsWith("/")) file_path = "/" + file_path;
-    Serial.printf("🔍 Normalized path: %s\n", file_path.c_str());
-    
-    // Create directory structure for the file
-    int last_slash = file_path.lastIndexOf('/');
-    if (last_slash > 0) {
-        String dir_path = file_path.substring(0, last_slash);
-        Serial.printf("📂 Creating directory: %s\n", dir_path.c_str());
-        if (!file_create_directory(dir_path)) {
-            Serial.printf("❌ Directory creation failed: %s\n", dir_path.c_str());
-            return false;
-        }
-        Serial.printf("✅ Directory ready: %s\n", dir_path.c_str());
-    }
-    
-    // Check if file already exists
-    if (LittleFS.exists(file_path)) {
-        Serial.printf("⚠️ File exists, will overwrite: %s\n", file_path.c_str());
-    }
-    
-    // Open file for writing
-    file_upload_state.upload_file = LittleFS.open(file_path, "w");
-    if (!file_upload_state.upload_file) {
-        Serial.printf("❌ Failed to open file: %s\n", file_path.c_str());
-        Serial.printf("💾 LittleFS status - Total: %d, Used: %d, Free: %d\n", 
-                     LittleFS.totalBytes(), LittleFS.usedBytes(), 
-                     LittleFS.totalBytes() - LittleFS.usedBytes());
-        return false;
-    }
-    
-    file_upload_state.current_path = file_path;
-    file_upload_state.expected_size = file_size;
-    file_upload_state.received_bytes = 0;
-    file_upload_state.upload_active = true;
-    file_upload_state.last_activity_ms = millis();
-    
-    Serial.println("✅ File ready for upload");
-    return true;
-}
-
-bool file_receive_data(String base64_data) {
-    if (!file_upload_state.upload_active) {
-        Serial.println("❌ No active upload");
-        return false;
-    }
-    
-    // Decode base64 data
-    int decoded_length = base64_data.length() * 3 / 4;
-    uint8_t* decoded_data = (uint8_t*)malloc(decoded_length);
-    
-    if (!decoded_data) {
-        Serial.println("❌ Memory allocation failed");
-        return false;
-    }
-    
-    // Simple base64 decode
-    int actual_length = base64_decode(base64_data, decoded_data, decoded_length);
-    
-    if (actual_length <= 0) {
-        free(decoded_data);
-        Serial.println("❌ Base64 decode failed");
-        return false;
-    }
-    
-    // Write to file
-    size_t written = file_upload_state.upload_file.write(decoded_data, actual_length);
-    free(decoded_data);
-    
-    if (written != actual_length) {
-        Serial.printf("❌ Write failed: %d/%d bytes\n", written, actual_length);
-        return false;
-    }
-    
-    file_upload_state.received_bytes += written;
-    file_upload_state.last_activity_ms = millis();
-    return true;
-}
-
-bool file_end_upload(String file_path) {
-    if (!file_upload_state.upload_active) {
-        Serial.println("❌ No active upload");
-        return false;
-    }
-    
-    file_upload_state.upload_file.close();
-    
-    Serial.printf("📦 Upload complete: %s\n", file_path.c_str());
-    Serial.printf("📊 Received: %d/%d bytes\n", file_upload_state.received_bytes, file_upload_state.expected_size);
-    
-    // CRITICAL FIX: Validate file size matches expected size
-    bool size_valid = (file_upload_state.received_bytes == file_upload_state.expected_size);
-    
-    if (!size_valid) {
-        Serial.printf("❌ File size mismatch! Expected %d, got %d bytes\n", 
-                     file_upload_state.expected_size, file_upload_state.received_bytes);
-        
-        // Delete the corrupted file
-        LittleFS.remove(file_path);
-        Serial.printf("🗑️ Corrupted file deleted: %s\n", file_path.c_str());
-        
-        // Reset upload state
-        file_upload_state.upload_active = false;
-        file_upload_state.current_path = "";
-        file_upload_state.expected_size = 0;
-        file_upload_state.received_bytes = 0;
-        
-        return false;
-    }
-    
-    // Reset upload state
-    file_upload_state.upload_active = false;
-    file_upload_state.current_path = "";
-    file_upload_state.expected_size = 0;
-    file_upload_state.received_bytes = 0;
-    
-    Serial.printf("✅ File validated: %s (%d bytes)\n", file_path.c_str(), file_upload_state.received_bytes);
-    return true;
-}
-
-// Simple base64 decoder
-int base64_decode(String input, uint8_t* output, int max_len) {
-    const char* chars = input.c_str();
-    int len = input.length();
-    int out_len = 0;
-    int val = 0;
-    int bits = 0;
-    
-    for (int i = 0; i < len && out_len < max_len; i++) {
-        char c = chars[i];
-        int char_val = -1;
-        
-        if (c >= 'A' && c <= 'Z') char_val = c - 'A';
-        else if (c >= 'a' && c <= 'z') char_val = c - 'a' + 26;
-        else if (c >= '0' && c <= '9') char_val = c - '0' + 52;
-        else if (c == '+') char_val = 62;
-        else if (c == '/') char_val = 63;
-        else if (c == '=') break; // Padding
-        
-        if (char_val != -1) {
-            val = (val << 6) | char_val;
-            bits += 6;
-            
-            if (bits >= 8) {
-                output[out_len++] = (val >> (bits - 8)) & 0xFF;
-                bits -= 8;
-            }
-        }
-    }
-    
-    return out_len;
-}
-
-// NEW SIMPLE TRANSFER PROTOCOL FUNCTIONS
-bool simple_transfer_start_session(String skin_name) {
-    Serial.println("🔧 DEBUG: simple_transfer_start_session called with: '" + skin_name + "'");
-    
-    // Reset any previous session
-    if (simple_transfer_state.session_active) {
-        Serial.println("⚠️ Closing previous transfer session");
-        simple_transfer_state.session_active = false;
-        if (simple_transfer_state.file_active && simple_transfer_state.current_file) {
-            simple_transfer_state.current_file.close();
-        }
-    }
-    
-    // Validate skin name
-    Serial.println("🔧 DEBUG: Validating skin name length: " + String(skin_name.length()));
-    if (skin_name.length() == 0 || skin_name.length() > 20) {
-        Serial.println("❌ Invalid skin name length: " + String(skin_name.length()));
-        return false;
-    }
-    
-    // Create skin directory
-    String skin_dir = "/skins/" + skin_name;
-    Serial.println("🔧 DEBUG: Creating skin directory: " + skin_dir);
-    if (!LittleFS.exists(skin_dir)) {
-        Serial.println("🔧 DEBUG: Directory doesn't exist, creating...");
-        if (!create_directory_recursive(skin_dir)) {
-            Serial.println("❌ Failed to create skin directory: " + skin_dir);
-            return false;
-        }
-        Serial.println("🔧 DEBUG: Directory created successfully");
-    } else {
-        Serial.println("🔧 DEBUG: Directory already exists");
-    }
-    
-    // Initialize session state
-    simple_transfer_state.current_skin_name = skin_name;
-    simple_transfer_state.session_active = true;
-    simple_transfer_state.file_active = false;
-    simple_transfer_state.last_activity_ms = millis();
-    
-    Serial.println("✅ Transfer session started for skin: " + skin_name);
-    Serial.println("🔧 DEBUG: simple_transfer_start_session returning true");
-    return true;
-}
-
-bool simple_transfer_start_file(String filename, size_t file_size) {
-    if (!simple_transfer_state.session_active) {
-        Serial.println("❌ No active transfer session");
-        return false;
-    }
-    
-    if (simple_transfer_state.file_active) {
-        Serial.println("❌ File already active, closing previous");
-        simple_transfer_state.current_file.close();
-    }
-    
-    // Parse filename to extract category and sprite name
-    // Expected format: category_spritename.bin
-    int underscore_pos = filename.indexOf('_');
-    int dot_pos = filename.lastIndexOf('.');
-    
-    if (underscore_pos == -1 || dot_pos == -1) {
-        Serial.println("❌ Invalid filename format: " + filename);
-        return false;
-    }
-    
-    String category = filename.substring(0, underscore_pos);
-    String sprite_name = filename.substring(underscore_pos + 1, dot_pos);
-    
-    // Create proper path: /skins/skinname/sprites/category_spritename.bin
-    String sprites_dir = "/skins/" + simple_transfer_state.current_skin_name + "/sprites";
-    if (!LittleFS.exists(sprites_dir)) {
-        if (!create_directory_recursive(sprites_dir)) {
-            Serial.println("❌ Failed to create sprites directory: " + sprites_dir);
-            return false;
-        }
-    }
-    
-    String full_path = sprites_dir + "/" + filename;
-    
-    // Open file for writing
-    simple_transfer_state.current_file = LittleFS.open(full_path, "w");
-    if (!simple_transfer_state.current_file) {
-        Serial.println("❌ Failed to create file: " + full_path);
-        return false;
-    }
-    
-    // Write BCAT header (required by sprite loader)
-    struct {
-        char magic[4];        // "BCAT"
-        uint16_t width;       // 64
-        uint16_t height;      // 64
-        uint16_t format;      // LV_IMG_CF_RGB565A8 (5)
-        uint32_t data_size;   // 12288 (64*64*3 bytes)
-        uint16_t reserved;    // 0 (padding)
-    } __attribute__((packed)) bcat_header;
-    
-    // Initialize BCAT header
-    memcpy(bcat_header.magic, "BCAT", 4);
-    bcat_header.width = 64;
-    bcat_header.height = 64;
-    bcat_header.format = 5;  // LV_IMG_CF_RGB565A8
-    bcat_header.data_size = 12288;  // 64*64*3 bytes
-    bcat_header.reserved = 0;
-    
-    // Write header to file
-    size_t header_written = simple_transfer_state.current_file.write((uint8_t*)&bcat_header, sizeof(bcat_header));
-    if (header_written != sizeof(bcat_header)) {
-        Serial.println("❌ Failed to write BCAT header");
-        simple_transfer_state.current_file.close();
-        LittleFS.remove(full_path);
-        return false;
-    }
-    
-    // Initialize file state
-    simple_transfer_state.current_filename = filename;
-    simple_transfer_state.expected_size = file_size;  // This is just the data size (12288)
-    simple_transfer_state.received_bytes = 0;         // Track data bytes (not including header)
-    simple_transfer_state.file_active = true;
-    simple_transfer_state.last_activity_ms = millis();
-    
-    Serial.println("✅ File ready with BCAT header: " + filename + " (data: " + String(file_size) + " bytes)");
-    return true;
-}
-
-bool simple_transfer_receive_chunk(int sequence, String base64_data) {
-    if (!simple_transfer_state.session_active || !simple_transfer_state.file_active) {
-        Serial.println("❌ No active file transfer");
-        return false;
-    }
-    
-    // Validate base64 data length (should be ~100 chars for 75-byte chunks)
-    if (base64_data.length() == 0 || base64_data.length() > 150) {
-        Serial.println("❌ Invalid chunk size: " + String(base64_data.length()) + " chars");
-        return false;
-    }
-    
-    // Decode base64 chunk
-    uint8_t decoded_buffer[150]; // Buffer for decoded data
-    int decoded_len = base64_decode(base64_data, decoded_buffer, sizeof(decoded_buffer));
-    
-    if (decoded_len <= 0) {
-        Serial.println("❌ Base64 decode failed");
-        return false;
-    }
-    
-    // Write to file
-    size_t written = simple_transfer_state.current_file.write(decoded_buffer, decoded_len);
-    if (written != decoded_len) {
-        Serial.println("❌ File write failed: " + String(written) + "/" + String(decoded_len) + " bytes");
-        return false;
-    }
-    
-    simple_transfer_state.received_bytes += written;
-    simple_transfer_state.last_activity_ms = millis();
-    
-    // Debug progress every 100 chunks
-    if (sequence % 100 == 0) {
-        float progress = (float)simple_transfer_state.received_bytes / simple_transfer_state.expected_size * 100.0;
-        Serial.printf("📊 Progress: %.1f%% (%d/%d bytes)\n", 
-                     progress, simple_transfer_state.received_bytes, simple_transfer_state.expected_size);
-    }
-    
-    return true;
-}
-
-bool simple_transfer_end_file(String filename) {
-    if (!simple_transfer_state.session_active || !simple_transfer_state.file_active) {
-        Serial.println("❌ No active file transfer");
-        return false;
-    }
-    
-    if (filename != simple_transfer_state.current_filename) {
-        Serial.println("❌ Filename mismatch: expected " + simple_transfer_state.current_filename + ", got " + filename);
-        return false;
-    }
-    
-    // Close file
-    simple_transfer_state.current_file.close();
-    
-    // Validate file size
-    if (simple_transfer_state.received_bytes != simple_transfer_state.expected_size) {
-        Serial.printf("❌ File size mismatch: expected %d, received %d bytes\n", 
-                     simple_transfer_state.expected_size, simple_transfer_state.received_bytes);
-        
-        // Remove incomplete file
-        String full_path = "/skins/" + simple_transfer_state.current_skin_name + "/" + filename;
-        LittleFS.remove(full_path);
-        simple_transfer_state.file_active = false;
-        return false;
-    }
-    
-    simple_transfer_state.file_active = false;
-    Serial.println("✅ File completed: " + filename + " (" + String(simple_transfer_state.received_bytes) + " bytes)");
-    return true;
-}
-
-bool simple_transfer_end_session(String skin_name) {
-    if (!simple_transfer_state.session_active) {
-        Serial.println("❌ No active transfer session");
-        return false;
-    }
-    
-    if (skin_name != simple_transfer_state.current_skin_name) {
-        Serial.println("❌ Skin name mismatch: expected " + simple_transfer_state.current_skin_name + ", got " + skin_name);
-        return false;
-    }
-    
-    // Close any active file
-    if (simple_transfer_state.file_active && simple_transfer_state.current_file) {
-        simple_transfer_state.current_file.close();
-    }
-    
-    // Reset session state
-    simple_transfer_state.session_active = false;
-    simple_transfer_state.file_active = false;
-    simple_transfer_state.current_skin_name = "";
-    simple_transfer_state.current_filename = "";
-    
-    Serial.println("✅ Transfer session completed for skin: " + skin_name);
-    return true;
-}
-
-bool simple_transfer_load_skin(String skin_name) {
-    Serial.println("🔧 DEBUG: simple_transfer_load_skin called for: '" + skin_name + "'");
-    
-    // Check if skin directory exists
-    String skin_dir = "/skins/" + skin_name;
-    Serial.println("🔧 DEBUG: Checking skin directory: " + skin_dir);
-    if (!LittleFS.exists(skin_dir)) {
-        Serial.println("❌ Skin directory not found: " + skin_name);
-        return false;
-    }
-    Serial.println("🔧 DEBUG: Skin directory exists");
-    
-    // Check if sprites directory exists
-    String sprites_dir = skin_dir + "/sprites";
-    Serial.println("🔧 DEBUG: Checking sprites directory: " + sprites_dir);
-    if (!LittleFS.exists(sprites_dir)) {
-        Serial.println("❌ Sprites directory not found: " + sprites_dir);
-        return false;
-    }
-    Serial.println("🔧 DEBUG: Sprites directory exists");
-    
-    // Use the existing v2_load_skin function
-    Serial.println("🔧 DEBUG: Calling v2_load_skin...");
-    if (v2_load_skin(skin_name.c_str())) {
-        Serial.println("✅ v2_load_skin successful for: " + skin_name);
-        return true;
-    } else {
-        Serial.println("❌ v2_load_skin failed for: " + skin_name);
-        return false;
-    }
-}
-
-void simple_transfer_list_skins() {
-    Serial.println("🔧 DEBUG: simple_transfer_list_skins() called");
-    fs::File skins_dir = LittleFS.open("/skins");
-    if (!skins_dir || !skins_dir.isDirectory()) {
-        Serial.println("🔧 DEBUG: /skins directory not found or not directory");
-        Serial.println("SKIN_LIST_START");
-        Serial.println("SKIN_LIST_END");
-        return;
-    }
-    
-    Serial.println("🔧 DEBUG: /skins directory opened successfully");
-    Serial.println("SKIN_LIST_START");
-    
-    fs::File entry = skins_dir.openNextFile();
-    int dir_count = 0;
-    while (entry) {
-        if (entry.isDirectory()) {
-            dir_count++;
-            String skin_name = entry.name();
-            Serial.println("🔧 DEBUG: Found directory: '" + skin_name + "'");
-            
-            // Remove any path prefix (just in case)
-            int last_slash = skin_name.lastIndexOf('/');
-            if (last_slash >= 0) {
-                skin_name = skin_name.substring(last_slash + 1);
-                Serial.println("🔧 DEBUG: Cleaned skin name: '" + skin_name + "'");
-            }
-            
-            // Check if this skin has the sprites directory (uploaded skins)
-            String sprites_dir = "/skins/" + skin_name + "/sprites";
-            Serial.println("🔧 DEBUG: Checking sprites directory: '" + sprites_dir + "'");
-            if (LittleFS.exists(sprites_dir)) {
-                Serial.println("🔧 DEBUG: Sprites directory exists! Adding skin: " + skin_name);
-                Serial.println("SKIN_AVAILABLE:" + skin_name);
-            } else {
-                Serial.println("🔧 DEBUG: Sprites directory does not exist for: " + skin_name);
-            }
-        }
-        entry.close();
-        entry = skins_dir.openNextFile();
-    }
-    
-    Serial.println("🔧 DEBUG: Processed " + String(dir_count) + " directories");
-    
-    skins_dir.close();
-    Serial.println("SKIN_LIST_END");
-}
-
-void debug_list_files(String path) {
-    Serial.println("🔧 DEBUG_FILES: Listing directory: " + path);
-    
-    fs::File dir = LittleFS.open(path);
-    if (!dir || !dir.isDirectory()) {
-        Serial.println("🔧 DEBUG_FILES: Directory not found or not directory: " + path);
-        return;
-    }
-    
-    fs::File entry = dir.openNextFile();
-    int count = 0;
-    while (entry) {
-        count++;
-        String entry_name = entry.name();
-        String full_path = path + "/" + entry_name;
-        
-        if (entry.isDirectory()) {
-            Serial.println("🔧 DEBUG_FILES: [DIR]  " + full_path);
-            
-            // If it's a directory, list its contents too
-            fs::File subdir = LittleFS.open(full_path);
-            if (subdir && subdir.isDirectory()) {
-                fs::File subentry = subdir.openNextFile();
-                while (subentry) {
-                    String subentry_name = subentry.name();
-                    String subfull_path = full_path + "/" + subentry_name;
-                    
-                    if (subentry.isDirectory()) {
-                        Serial.println("🔧 DEBUG_FILES:   [DIR]  " + subfull_path);
-                    } else {
-                        Serial.println("🔧 DEBUG_FILES:   [FILE] " + subfull_path + " (" + String(subentry.size()) + " bytes)");
-                    }
-                    subentry.close();
-                    subentry = subdir.openNextFile();
-                }
-                subdir.close();
-            }
-        } else {
-            Serial.println("🔧 DEBUG_FILES: [FILE] " + full_path + " (" + String(entry.size()) + " bytes)");
-        }
-        
-        entry.close();
-        entry = dir.openNextFile();
-    }
-    
-    dir.close();
-    Serial.println("🔧 DEBUG_FILES: Total entries: " + String(count));
-}
-
-void debug_examine_sprite(String filepath) {
-    Serial.println("🔧 DEBUG_SPRITE: Examining file: " + filepath);
-    
-    if (!LittleFS.exists(filepath)) {
-        Serial.println("🔧 DEBUG_SPRITE: File not found: " + filepath);
-        return;
-    }
-    
-    fs::File file = LittleFS.open(filepath, "r");
-    if (!file) {
-        Serial.println("🔧 DEBUG_SPRITE: Cannot open file: " + filepath);
-        return;
-    }
-    
-    size_t fileSize = file.size();
-    Serial.println("🔧 DEBUG_SPRITE: File size: " + String(fileSize) + " bytes");
-    
-    // Check if it has BCAT header (16 bytes + 12288 data = 12304 total)
-    if (fileSize == 12304) {
-        Serial.println("🔧 DEBUG_SPRITE: Expected BCAT file size (12304 bytes)");
-        
-        // Read BCAT header
-        uint8_t header[16];
-        file.read(header, 16);
-        
-        Serial.print("🔧 DEBUG_SPRITE: Header signature: ");
-        for (int i = 0; i < 4; i++) {
-            Serial.print((char)header[i]);
-        }
-        Serial.println();
-        
-        uint16_t width = (header[5] << 8) | header[4];
-        uint16_t height = (header[7] << 8) | header[6];
-        uint16_t format = (header[9] << 8) | header[8];
-        uint32_t data_size = (header[13] << 24) | (header[12] << 16) | (header[11] << 8) | header[10];
-        
-        Serial.println("🔧 DEBUG_SPRITE: Width: " + String(width));
-        Serial.println("🔧 DEBUG_SPRITE: Height: " + String(height));
-        Serial.println("🔧 DEBUG_SPRITE: Format: " + String(format));
-        Serial.println("🔧 DEBUG_SPRITE: Data size: " + String(data_size));
-        
-        // Check first few bytes of sprite data
-        uint8_t sample[12];
-        file.read(sample, 12);
-        Serial.print("🔧 DEBUG_SPRITE: First 12 data bytes: ");
-        for (int i = 0; i < 12; i++) {
-            Serial.printf("%02X ", sample[i]);
-        }
-        Serial.println();
-        
-    } else {
-        Serial.println("🔧 DEBUG_SPRITE: Unexpected file size (expected 12304)");
-    }
-    
-    file.close();
-}
-
-// Helper function to create directories recursively
-bool create_directory_recursive(String path) {
-    if (LittleFS.exists(path)) {
-        return true;
-    }
-    
-    int last_slash = path.lastIndexOf('/');
-    if (last_slash > 0) {
-        String parent = path.substring(0, last_slash);
-        if (!create_directory_recursive(parent)) {
-            return false;
-        }
-    }
-    
-    return LittleFS.mkdir(path);
-}
-
 void loop() {
     handleSerialCommands();
     
     uint32_t current_time = millis();
 
-    // Check for upload timeouts (both old and new protocols)
-    checkUploadTimeout();
-    checkNewUploadTimeout();
-
-    // Auto-timeout stuck uploads (e.g., after host disconnect)
-    if (file_upload_state.upload_active) {
-        if (current_time - file_upload_state.last_activity_ms > 5000) { // 5 seconds of inactivity
-            file_upload_state.upload_file.close();
-            if (file_upload_state.current_path.length() > 0) {
-                LittleFS.remove(file_upload_state.current_path);
-            }
-            file_upload_state.upload_active = false;
-            file_upload_state.current_path = "";
-            file_upload_state.expected_size = 0;
-            file_upload_state.received_bytes = 0;
-            file_upload_state.last_activity_ms = 0;
-            upload_in_progress = false;  // Resume animations on timeout
-            Serial.println("❌ Upload timed out - state cleared");
-            Serial.println("🎮 Animations resumed after file timeout");
-        }
-    }
+    // Upload protocols disabled; no timeout checks
 
     // Note: Upload timeout is already checked above
     
@@ -3360,7 +2110,7 @@ void loop() {
             current_sprite_hash += (uint32_t)sprite_manager.current_sprites[i];
         }
         
-        // Only re-render if sprites changed or it's been too long (forced refresh)
+        // Only re-render if sprites changed, we're forcing a refresh, or it's been too long
         if (current_sprite_hash != last_sprite_hash || (current_time - last_animation_update) > 200) {
             sprite_render_layers(&sprite_manager, cat_canvas, current_time);
             last_sprite_hash = current_sprite_hash;
@@ -3382,6 +2132,8 @@ void loop() {
         lv_timer_handler();
         last_lvgl_update = current_time;
     }
+    
+    updateBacklightAutoDim(current_time);
     
     delay(2);  // Reduced from 5ms for better responsiveness
 } 

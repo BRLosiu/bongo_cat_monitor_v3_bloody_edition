@@ -10,6 +10,7 @@ class KeyboardMonitor {
         this.eventEmitter = eventEmitter;
         this.keyboardListener = null;
         this.isMonitoring = false;
+        this.platform = process.platform;
         
         // WPM calculation data - FAST RESPONSE LIKE PYTHON APP
         this.keystrokes = [];
@@ -28,7 +29,8 @@ class KeyboardMonitor {
         // KEYPRESS-DRIVEN ANIMATION SYSTEM
         this.lastWPMUpdate = 0;
         this.wpmUpdateThrottle = 50; // Very fast updates during typing (was 500ms)
-        this.idleTimeout = 1000; // 1 second idle timeout like Python app
+        this.idleTimeout = 1000; // 1 second idle timeout for animations (paws go idle)
+        this.streakIdleTimeout = 3000; // 3 seconds idle timeout for streak reset (more forgiving)
         this.typingActive = false; // Track active typing state
         
         // SIMPLIFIED: Animation state machine for keypress-driven animations
@@ -52,6 +54,13 @@ class KeyboardMonitor {
         
         // Fallback mode flag
         this.fallbackMode = false;
+        this.permissionStatus = {
+            state: 'unknown',
+            reason: null,
+            error: null,
+            message: null,
+            lastUpdated: null
+        };
 
         
         console.log('Keyboard Monitor initialized');
@@ -101,7 +110,14 @@ class KeyboardMonitor {
             // Reset session data
             this.resetSession();
 
+            this.fallbackMode = false;
             this.isMonitoring = true;
+            this.emitPermissionStatus({
+                state: 'ready',
+                reason: null,
+                error: null,
+                message: null
+            });
             console.log('✅ Keyboard monitoring started successfully');
             console.log('🧪 Test: Type something to see if WPM detection works...');
 
@@ -141,9 +157,8 @@ class KeyboardMonitor {
             this.wpmTimer = null;
         }
         
-
-
             this.isMonitoring = false;
+            this.fallbackMode = false;
             console.log('Keyboard monitoring stopped');
 
             return { success: true };
@@ -154,6 +169,18 @@ class KeyboardMonitor {
         }
     }
 
+    async retryMonitoring() {
+        console.log('Retrying keyboard monitoring after permission update...');
+        await this.stopMonitoring();
+        this.emitPermissionStatus({
+            state: 'retrying',
+            reason: this.permissionStatus.reason,
+            error: null,
+            message: 'Checking keyboard access...'
+        });
+        return this.startMonitoring();
+    }
+
     /**
      * Setup keyboard event handlers - now using global keyboard listener
      */
@@ -162,21 +189,48 @@ class KeyboardMonitor {
         // Event handlers are set up in the keyboardListener.addListener() call
     }
 
+    emitPermissionStatus(update = {}) {
+        const mergedStatus = {
+            state: update.state || this.permissionStatus.state,
+            reason: update.reason !== undefined ? update.reason : this.permissionStatus.reason,
+            error: update.error !== undefined ? update.error : this.permissionStatus.error,
+            message: update.message !== undefined ? update.message : this.permissionStatus.message,
+            lastUpdated: Date.now()
+        };
+
+        this.permissionStatus = mergedStatus;
+
+        if (this.eventEmitter && typeof this.eventEmitter.emit === 'function') {
+            this.eventEmitter.emit('keyboard-permission-required', {
+                platform: this.platform,
+                ...mergedStatus
+            });
+        }
+    }
+
+    getPermissionStatus() {
+        return { ...this.permissionStatus, platform: this.platform };
+    }
+
     /**
      * Enhanced error handling and permission guidance
      */
     handlePermissionError(error) {
-        console.error('🚫 Keyboard monitoring permission error:', error.message);
-        console.error('');
-        console.error('💡 Solutions for Windows:');
-        console.error('   1. Close the app completely');
-        console.error('   2. Right-click the app and select "Run as Administrator"');
-        console.error('   3. If using antivirus, add the app to exclusions');
-        console.error('   4. Check Windows Defender settings');
-        console.error('');
-        console.error('💡 Alternative: Use the "Test WPM" button for manual testing');
-        
-        this.enableFallbackMode();
+        console.error('🚫 Keyboard monitoring start error:', error.message);
+
+        const classification = this.classifyStartError(error);
+
+        this.emitPermissionStatus({
+            state: classification.state,
+            reason: classification.reason,
+            error: classification.error,
+            message: classification.message
+        });
+
+        this.enableFallbackMode({
+            reason: classification.reason,
+            message: classification.message
+        });
     }
 
     /**
@@ -457,25 +511,30 @@ class KeyboardMonitor {
     }
     
     /**
-     * Check for idle timeout - IMMEDIATE ANIMATION STOP LIKE PYTHON APP
+     * Check for idle timeout - SEPARATE ANIMATION AND STREAK TIMEOUTS
      */
     checkIdleTimeout() {
         const now = Date.now();
         const timeSinceLastKey = now - this.currentSession.lastKeystrokeTime;
         
-        // If typing was active but now idle (1 second timeout like Python app)
+        // ANIMATION IDLE: Quick timeout for visual feedback (1 second)
         if (this.typingActive && timeSinceLastKey > this.idleTimeout) {
             this.typingActive = false;
             this.currentSession.currentWPM = 0;
-            
-            // CONTINUOUS TYPING: Reset duration tracking when going idle
-            this.resetContinuousTyping();
             
             // KEYPRESS-DRIVEN ANIMATION: Return to idle animation frame
             this.resetAnimationToIdle();
             
             // Emit immediate idle state
             this.calculateAndEmitWPM();
+            
+            console.log('🎬 Animations went idle after 1 second pause');
+        }
+        
+        // STREAK RESET: Longer timeout for streak persistence (3 seconds)
+        if (this.continuousTypingStartTime && timeSinceLastKey > this.streakIdleTimeout) {
+            console.log('⏱️ Streak reset after 3 second pause');
+            this.resetContinuousTyping();
         }
     }
 
@@ -485,8 +544,19 @@ class KeyboardMonitor {
     calculateAndEmitWPM() {
         try {
             const now = Date.now();
-            const wpm = this.typingActive ? this.calculateWPM(now) : 0; // Force 0 WPM when idle
-            
+            const rawWpm = this.calculateWPM(now);
+            const timeSinceLastKey = now - (this.currentSession.lastKeystrokeTime || now);
+            let wpm = rawWpm;
+
+            if (!this.typingActive && timeSinceLastKey > this.idleTimeout) {
+                wpm = 0;
+                this.previousWPM = 0;
+            }
+
+            if (!Number.isFinite(wpm) || wpm < 0) {
+                wpm = 0;
+            }
+
             this.currentSession.currentWPM = wpm;
 
             // Emit typing stats with proper active state like Python app
@@ -496,7 +566,7 @@ class KeyboardMonitor {
                 sessionDuration: this.currentSession.startTime ? 
                     Math.round((now - this.currentSession.startTime) / 1000) : 0,
                 lastKeystroke: this.currentSession.lastKeystrokeTime,
-                isActive: this.typingActive // Use actual typing state like Python app
+                isActive: this.typingActive || wpm > 0 // Treat non-zero WPM as active
             };
             
             // WPM troubleshooting can be enabled if needed
@@ -521,7 +591,7 @@ class KeyboardMonitor {
         // Start continuous typing session if not already started
         if (!this.continuousTypingStartTime) {
             this.continuousTypingStartTime = now;
-            console.log('🏁 Continuous typing session started');
+            console.log('🏁 Continuous typing streak started! Type for 5s for effects, 10s for happy face');
         }
         
         // Calculate duration of continuous typing
@@ -553,9 +623,19 @@ class KeyboardMonitor {
             });
         }
         
-        // Debug logging for tracking
+        // Debug logging for tracking progress
         if (duration > 1000 && duration % 1000 < 50) { // Log every second (with 50ms tolerance)
-            console.log(`⏱️ Continuous typing: ${Math.round(duration/1000)}s (effects: ${this.effectsActive}, happy: ${this.happyFaceActive})`);
+            const secondsTyped = Math.round(duration/1000);
+            const effectsIn = Math.max(0, 5 - secondsTyped);
+            const happyIn = Math.max(0, 10 - secondsTyped);
+            
+            if (secondsTyped < 5) {
+                console.log(`⏱️ Continuous typing: ${secondsTyped}s (effects in ${effectsIn}s)`);
+            } else if (secondsTyped < 10) {
+                console.log(`⏱️ Continuous typing: ${secondsTyped}s (✨ effects active, happy face in ${happyIn}s)`);
+            } else {
+                console.log(`⏱️ Continuous typing: ${secondsTyped}s (✨ effects + 😊 happy face active)`);
+            }
         }
     }
 
@@ -659,7 +739,7 @@ class KeyboardMonitor {
         const timeSpanSeconds = timeSpanMs / 1000;
         
         // Minimum time span like Python app (0.4 seconds)
-        if (timeSpanSeconds < 0.4) {
+        if (timeSpanSeconds < 0.1) {
             return 0;
         }
 
@@ -674,13 +754,9 @@ class KeyboardMonitor {
             this.previousWPM = 0;
         }
         
-        let smoothedWPM;
-        if (this.previousWPM > 0) {
-            // 60% previous + 40% new (like Python app)
-            smoothedWPM = (this.previousWPM * 0.6) + (rawWPM * 0.4);
-        } else {
-            smoothedWPM = rawWPM;
-        }
+        const alpha = 0.04; // smoothing factor (0-1), lower = smoother
+        const previous = this.previousWPM || 0;
+        const smoothedWPM = previous + alpha * (rawWPM - previous);
         
         // Cache for next calculation
         this.previousWPM = smoothedWPM;
@@ -821,25 +897,102 @@ class KeyboardMonitor {
     /**
      * Enable fallback mode when global keyboard listener fails
      */
-    enableFallbackMode() {
-        console.log('🔄 Enabling fallback mode - manual WPM testing available');
-        console.log('💡 Use the "Test WPM" button in the UI to simulate typing for testing');
-        console.log('💡 Or type in the built-in typing test area for real WPM detection');
-        
-        // Set a flag to indicate fallback mode
+    enableFallbackMode(details = {}) {
+        console.log('🔄 Enabling keyboard fallback mode');
         this.fallbackMode = true;
-        
-        // Emit a special event to notify the UI
+
+        if (!this.eventEmitter || typeof this.eventEmitter.emit !== 'function') {
+            return;
+        }
+
+        const reason = details.reason || 'general';
+        const message = details.message || this.buildFallbackMessage(reason);
+
         this.eventEmitter.emit('keyboard-fallback', {
             mode: 'fallback',
-            message: 'Global keyboard monitoring failed. Admin rights required for global keystroke detection.',
-            solutions: [
-                'Close app and run as Administrator',
-                'Check antivirus/Windows Defender settings',
-                'Use Test WPM button for manual testing',
-                'Use built-in typing area for real WPM detection'
-            ]
+            platform: this.platform,
+            reason,
+            message,
+            solutions: this.buildFallbackSolutions(reason)
         });
+    }
+
+
+
+    buildFallbackMessage(reason) {
+        if (this.platform === 'darwin') {
+            if (reason === 'helper-missing') {
+                return 'The macOS keyboard helper is not present. Build the helper before packaging.';
+            }
+            if (reason === 'permission-denied') {
+                return 'macOS blocked global key capture. Enable Input Monitoring and Accessibility permissions.';
+            }
+            return 'Keyboard monitoring is unavailable on macOS.';
+        }
+
+        return 'Global keyboard monitoring failed. Administrative permissions may be required.';
+    }
+
+    buildFallbackSolutions(reason) {
+        if (this.platform === 'darwin') {
+            if (reason === 'helper-missing') {
+                return [
+                    'Build the MacKeyServer helper on macOS (`npm run compile-mac`).',
+                    'Copy the helper into node_modules before packaging.'
+                ];
+            }
+
+            return [
+                'Open System Settings > Privacy & Security.',
+                'Grant access for Bongo Cat under Input Monitoring and Accessibility.',
+                'Restart the app and press "Check Again".'
+            ];
+        }
+
+        return [
+            'Run the app with administrative privileges.',
+            'Ensure antivirus software allows global key capture.',
+            'Use Test WPM for manual input while permissions are unavailable.'
+        ];
+    }
+
+    classifyStartError(error) {
+        const message = (error?.message || '').toLowerCase();
+        const code = error?.code || '';
+
+        if (this.platform === 'darwin') {
+            if (code === 'ENOENT' || message.includes('mackeyserver') || message.includes('no such file')) {
+                return {
+                    state: 'helper-missing',
+                    reason: 'helper-missing',
+                    message: 'MacKeyServer helper binary is missing.',
+                    error: error.message
+                };
+            }
+
+            if (message.includes('not permitted') || message.includes('permission') || message.includes('denied')) {
+                return {
+                    state: 'permission-required',
+                    reason: 'permission-denied',
+                    message: 'macOS requires Input Monitoring and Accessibility permissions.',
+                    error: error.message
+                };
+            }
+
+            return {
+                state: 'error',
+                reason: 'unknown',
+                message: 'Keyboard monitoring failed on macOS.',
+                error: error.message
+            };
+        }
+
+        return {
+            state: 'error',
+            reason: 'general',
+            message: 'Keyboard monitoring failed.',
+            error: error.message
+        };
     }
 
 
