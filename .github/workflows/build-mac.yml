@@ -1,0 +1,49 @@
+name: build-macos
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  mac:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - runner: macos-13
+            arch: x64
+          - runner: macos-14
+            arch: arm64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            bongo-cat-electron/package-lock.json
+
+      - name: Install dependencies
+        run: |
+          npm ci
+          cd bongo-cat-electron
+          npm ci
+
+      - name: Build DMG
+        run: |
+          cd bongo-cat-electron
+          npm run build:mac -- --${{ matrix.arch }}
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bongo-cat-mac-${{ matrix.arch }}
+          path: bongo-cat-electron/dist/*.dmg
+

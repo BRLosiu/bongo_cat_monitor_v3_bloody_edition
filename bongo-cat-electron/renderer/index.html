@@ -13,7 +13,7 @@
         <!-- Header -->
         <header class="app-header">
             <div class="logo">
-                <h1>🐱 Bongo Cat</h1>
+                <h1>Bongo Cat</h1>
                 <p class="subtitle">ESP32 Desktop Companion</p>
             </div>
             <div class="status-indicator" id="connectionStatus">
@@ -24,115 +24,289 @@
 
         <!-- Main Content -->
         <main class="app-main">
-            <!-- Connection Section -->
-            <section class="card">
-                <h2>📡 Device Connection</h2>
-                <div class="connection-controls">
-                    <select id="portSelect" class="port-select">
-                        <option value="">Select ESP32 Port...</option>
-                    </select>
-                    <button id="connectBtn" class="btn btn-primary">Connect</button>
-                    <button id="refreshBtn" class="btn btn-secondary">Refresh</button>
-                </div>
-                <div class="connection-info" id="connectionInfo">
-                    <p>Select a port and click Connect to start monitoring</p>
-                </div>
-            </section>
+            <div class="app-main__grid">
+                <div class="app-main__column app-main__column--primary">
+                    <section class="card card-alert" id="keyboardPermissionBanner" aria-live="polite" style="display:none;">
+                        <div class="permission-banner">
+                            <div class="permission-banner__text">
+                                <h3 id="keyboardPermissionTitle">Keyboard Access Required</h3>
+                                <p id="keyboardPermissionMessage">macOS needs additional permissions to capture keystrokes.</p>
+                            </div>
+                            <div class="permission-banner__actions">
+                                <button id="keyboardPermissionRetry" class="btn btn-primary">Check Again</button>
+                            </div>
+                        </div>
+                    </section>
 
-            <!-- Stats Section -->
-            <section class="card">
-                <h2>📊 Live Stats</h2>
+                    <!-- Connection Section -->
+                    <section class="card card-connection">
+                        <h2>Device Connection</h2>
+                        <div class="connection-controls">
+                            <select id="portSelect" class="port-select">
+                                <option value="">Select ESP32 Port...</option>
+                            </select>
+                            <button id="connectBtn" class="btn btn-primary">Connect</button>
+                            <button id="refreshBtn" class="btn btn-secondary">Refresh</button>
+                        </div>
+                        <div class="connection-info" id="connectionInfo">
+                            <p>Select a port and click Connect to start monitoring</p>
+                        </div>
+                    </section>
+
+                    <!-- Stats Section -->
+                    <section class="card card-stats">
+                        <h2>Live Stats</h2>
                 <div class="stats-grid">
                     <div class="stat-item">
-                        <label>Typing Speed</label>
-                        <span class="stat-value" id="wpmValue">0 WPM</span>
+                        <span class="stat-item__label">Typing Speed</span>
+                        <span class="stat-value" id="wpmValue">-- WPM</span>
                     </div>
                     <div class="stat-item">
-                        <label>CPU Usage</label>
-                        <span class="stat-value" id="cpuValue">0%</span>
-                    </div>
-                    <div class="stat-item">
-                        <label>RAM Usage</label>
-                        <span class="stat-value" id="ramValue">0%</span>
-                    </div>
-                    <div class="stat-item">
-                        <label>Current Time</label>
+                        <span class="stat-item__label">Current Time</span>
                         <span class="stat-value" id="timeValue">--:--</span>
                     </div>
+                    <div class="stat-item stat-item--device">
+                        <span class="stat-value" id="enhancedStatsValue" aria-live="polite">Waiting for stats…</span>
+                    </div>
                 </div>
-            </section>
+                        <p class="stat-note" id="statsLimitationsNote" style="display:none;">macOS limits live stats to CPU and memory.</p>
+                    </section>
 
-            <!-- Controls Section -->
-            <section class="card">
-                <h2>⚙️ Controls</h2>
-                <div class="control-buttons">
-                    <button id="settingsBtn" class="btn btn-secondary">
-                        🔧 Display Settings
-                    </button>
+                    <!-- Controls Section -->
+                    <section class="card card-actions">
+                        <h2>Controls</h2>
+                        <div class="control-buttons">
+                            <button id="settingsBtn" class="btn btn-secondary">
+                                Display Settings
+                            </button>
+                        </div>
+                    </section>
                 </div>
-            </section>
 
-            <!-- Skin Selection Section (V2) -->
-            <section class="card">
-                <h2>🎨 Appearance</h2>
-                <div class="skin-controls">
-                    <div class="skin-selector">
-                        <label for="skinSelect">Current Skin:</label>
-                        <select id="skinSelect" class="skin-select">
-                            <option value="stock">Stock (Default)</option>
-                        </select>
-                        <button id="applySkinBtn" class="btn btn-primary">Apply Skin</button>
-                    </div>
-                    <div class="skin-status" id="skinStatus">
-                        <span class="skin-info">Using compiled sprites</span>
-                    </div>
-                    <div class="skin-actions">
-                        <button id="refreshSkinsBtn" class="btn btn-secondary">
-                            🔄 Refresh Skins
-                        </button>
-                        <button id="resetToStockBtn" class="btn btn-outline">
-                            🏠 Reset to Stock
-                        </button>
-                    </div>
-                </div>
-            </section>
+                <div class="app-main__column app-main__column--secondary">
+                    <!-- Appearance Section -->
+                    <section class="card card-appearance">
+                        <div class="card-header card-header--subtle">
+                            <div>
+                                <h2>Appearance</h2>
+                                <p class="card-subtitle">Swap skins, add overlays, and remember your look across restarts.</p>
+                            </div>
+                        </div>
+                        <div class="appearance-grid">
+                            <div class="appearance-controls">
+                                <div class="appearance-field">
+                                    <label class="field-label" for="appearanceSkin">Skin</label>
+                                    <select id="appearanceSkin" class="setting-select">
+                                        <option value="stock">stock</option>
+                                    </select>
+                                </div>
+                                <div class="appearance-field">
+                                    <label class="field-label" for="appearanceElement">Element Overlay</label>
+                                    <select id="appearanceElement" class="setting-select">
+                                        <option value="">OFF</option>
+                                        <option value="band">band</option>
+                                        <option value="basebal_hat">basebal_hat</option>
+                                        <option value="berserk">berserk</option>
+                                        <option value="gentelman">gentelman</option>
+                                        <option value="katana">katana</option>
+                                        <option value="kratos">kratos</option>
+                                        <option value="luffy">luffy</option>
+                                        <option value="mario_hat">mario_hat</option>
+                                        <option value="naruto_headband">naruto_headband</option>
+                                        <option value="wizard">wizard</option>
+                                        <option value="wizard2">wizard2</option>
+                                    </select>
+                                </div>
+                                <div class="appearance-toggle">
+                                    <label class="switch">
+                                        <input type="checkbox" id="rememberAppearance" checked>
+                                        <span class="switch-indicator"></span>
+                                        <span class="switch-label">Remember on startup</span>
+                                    </label>
+                                </div>
+                                <div class="appearance-tier">
+                                    <div class="appearance-tier__heading">
+                                        <span id="skinTierLabel" class="field-label">Unlock higher tiers</span>
+                                        <button id="showUnlockBtn" type="button" class="btn btn-outline btn-small" style="display:none;">Enter password</button>
+                                    </div>
+                                    <div class="appearance-tier__form" id="skinTierInputRow">
+                                        <input type="password" id="skinTierPassword" class="setting-input" placeholder="Enter tier password">
+                                        <button id="unlockSkinBtn" type="button" class="btn btn-secondary">Unlock</button>
+                                    </div>
+                                    <div id="skinTierStatus" class="helper-text info"></div>
+                                </div>
+                                <div class="appearance-preview__actions">
+                                    <button id="applyAppearanceBtn" class="btn btn-primary">Apply</button>
+                                    <button id="clearAppearanceBtn" class="btn btn-outline">Clear</button>
+                                </div>
+                            </div>
+                        </div>
+                    </section>
 
-            <!-- Skin Upload Section (Coming Soon) -->
-            <section class="card">
-                <h2>📤 Skin Upload</h2>
-                <div class="upload-placeholder">
-                    <div class="placeholder-content">
-                        <div class="placeholder-icon">🚧</div>
-                        <h3>Coming Soon</h3>
-                        <p>Serial skin upload functionality will be implemented here.</p>
-                        <p class="placeholder-details">Upload custom skins via serial connection to your ESP32.</p>
+                    <div class="supporter-stack">
+                        <div class="supporter-section supporter-section--chonky supporter-tier-trigger" aria-labelledby="chonkySupporterHeading" data-tier="chonky" role="button" tabindex="0">
+                            <div class="supporter-message supporter-message--chonky" id="chonkySupporterHeading">
+                                Thanks to all chonky cats
+                            </div>
+                            <div class="supporter-ticker supporter-ticker--chonky" id="chonkyTicker" aria-label="Chonky cat tier supporters">
+                                <div class="supporter-track" id="chonkyTrack" role="list"></div>
+                            </div>
+                        </div>
+
+                        <div class="supporter-section supporter-section--small supporter-tier-trigger" aria-labelledby="smallSupporterHeading" data-tier="small" role="button" tabindex="0">
+                            <div class="supporter-message supporter-message--small" id="smallSupporterHeading">
+                                Thanks to all small cats
+                            </div>
+                            <div class="supporter-ticker supporter-ticker--small" id="smallTicker" aria-label="Small cat tier supporters">
+                                <div class="supporter-track" id="smallTrack" role="list"></div>
+                            </div>
+                        </div>
                     </div>
                 </div>
-            </section>
+            </div>
+
+            <!-- Skin Manager removed -->
 
 
         </main>
 
+        <footer class="app-footer">
+            <div class="supporter-tier supporter-tier--gigacat supporter-tier-trigger" data-tier="gigacat" role="button" tabindex="0" aria-labelledby="gigacatSupporterHeading">
+                <div class="supporter-message supporter-message--gigacat" id="gigacatSupporterHeading" role="heading" aria-level="2">
+                    Thanks to all gigacats
+                </div>
+                <div class="supporter-ticker supporter-ticker--gigacat" id="supporterTicker" aria-label="Project supporters">
+                    <div class="supporter-track" id="supporterTrack" role="list"></div>
+                </div>
+            </div>
+        </footer>
 
+        <div class="supporter-overlay" id="supporterOverlay" data-state="hidden" aria-hidden="true">
+            <div class="supporter-overlay__backdrop" id="supporterOverlayBackdrop"></div>
+            <div class="supporter-overlay__panel" id="supporterOverlayPanel" role="dialog" aria-modal="true" aria-labelledby="supporterOverlayTitle" aria-describedby="supporterOverlayCount">
+                <button type="button" class="supporter-overlay__close" id="supporterOverlayClose" aria-label="Close supporter list">&times;</button>
+                <h2 class="supporter-overlay__title" id="supporterOverlayTitle"></h2>
+                <div class="supporter-overlay__count" id="supporterOverlayCount"></div>
+                <div class="supporter-overlay__list" id="supporterOverlayList" role="list"></div>
+            </div>
+        </div>
 
         <!-- Settings Modal (hidden by default) -->
         <div class="modal" id="settingsModal">
             <div class="modal-content">
                 <div class="modal-header">
-                    <h2>⚙️ Settings</h2>
+                    <h2>Settings</h2>
                     <button class="modal-close" id="closeSettings">&times;</button>
                 </div>
                 <div class="modal-body">
-                    <h3>📺 Display Settings</h3>
+                    <h3>Enhanced System Stats Configuration</h3>
                     <div class="settings-section">
-                        <div class="setting-group">
-                            <label for="showCpu">Show CPU Usage</label>
-                            <input type="checkbox" id="showCpu" checked>
+                        <div class="stats-selection-container">
+                            <div class="stats-selector">
+                                <div class="selector-header">
+                                    <h4>Select Stats to Display (Maximum 6)</h4>
+                                    <div class="stats-counter">
+                                        <span id="selectedStatsCount">0</span>/6 selected
+                                    </div>
+                                </div>
+                                
+                                <div class="selected-stats-summary" id="selectedStatsSummary" style="display: none;">
+                                    <div class="summary-header">Currently Selected:</div>
+                                    <div class="summary-tags" id="selectedStatsTags"></div>
+                                </div>
+                                
+                                <div class="stats-grid">
+                                    <div class="stat-option">
+                                        <label class="stat-label">
+                                            <input type="checkbox" id="stat-cpu" data-stat="cpu">
+                                            <span class="stat-icon cpu-icon">🖥️</span>
+                                            <span class="stat-name">CPU Usage</span>
+                                            <span class="stat-unit">%</span>
+                                        </label>
+                                    </div>
+                                    
+                                    <div class="stat-option">
+                                        <label class="stat-label">
+                                            <input type="checkbox" id="stat-cpu-temp" data-stat="cpu_temp">
+                                            <span class="stat-icon temp-icon">🌡️</span>
+                                            <span class="stat-name">CPU Temperature</span>
+                                            <span class="stat-unit">C</span>
+                                        </label>
+                                    </div>
+                                    
+                                    <div class="stat-option">
+                                        <label class="stat-label">
+                                            <input type="checkbox" id="stat-memory" data-stat="memory">
+                                            <span class="stat-icon memory-icon">💾</span>
+                                            <span class="stat-name">Memory Usage</span>
+                                            <span class="stat-unit">%</span>
+                                        </label>
+                                    </div>
+                                    
+                                    <div class="stat-option">
+                                        <label class="stat-label">
+                                            <input type="checkbox" id="stat-gpu" data-stat="gpu">
+                                            <span class="stat-icon gpu-icon">🎮</span>
+                                            <span class="stat-name">GPU Usage</span>
+                                            <span class="stat-unit">%</span>
+                                        </label>
+                                    </div>
+                                    
+                                    <div class="stat-option">
+                                        <label class="stat-label">
+                                            <input type="checkbox" id="stat-gpu-temp" data-stat="gpu_temp">
+                                            <span class="stat-icon temp-icon">🌡️</span>
+                                            <span class="stat-name">GPU Temperature</span>
+                                            <span class="stat-unit">C</span>
+                                        </label>
+                                    </div>
+                                    
+
+                                    
+                                    <div class="stat-option">
+                                        <label class="stat-label">
+                                            <input type="checkbox" id="stat-uptime" data-stat="uptime">
+                                            <span class="stat-icon uptime-icon">⏱️</span>
+                                            <span class="stat-name">System Uptime</span>
+                                            <span class="stat-unit">hours</span>
+                                        </label>
+                                    </div>
+                                </div>
+                                
+                                <div class="preset-configs">
+                                    <h5>Quick Presets</h5>
+                                    <div class="preset-buttons">
+                                        <button class="btn btn-outline btn-small" data-preset="basic">Basic (CPU, RAM)</button>
+                                        <button class="btn btn-outline btn-small" data-preset="gaming">Gaming (CPU, GPU, Temps)</button>
+                                        <button class="btn btn-outline btn-small" data-preset="monitoring">Full Monitoring (6 stats)</button>
+                                        <button class="btn btn-outline btn-small" data-preset="clear">Clear All</button>
+                                    </div>
+                                </div>
+                            </div>
+                            
+                            <div class="stats-preview">
+                                <h4>ESP32 Display Preview</h4>
+                                <div class="esp32-preview-container">
+                                    <div class="esp32-screen" id="esp32Preview">
+                                        <div class="preview-content">
+                                            <div class="preview-note">Select stats to see preview</div>
+                                        </div>
+                                    </div>
+                                    <div class="preview-info">
+                                        <div class="preview-dimensions">320x240 pixels</div>
+                                        <div class="preview-layout" id="previewLayout">No layout selected</div>
+                                        <div class="lhm-status" id="lhmStatus">
+                                            <span class="status-icon" id="lhmStatusIcon">🔧</span>
+                                            <span class="status-text" id="lhmStatusText">LHM: Checking...</span>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
                         </div>
-                        <div class="setting-group">
-                            <label for="showRam">Show RAM Usage</label>
-                            <input type="checkbox" id="showRam" checked>
-                        </div>
+                    </div>
+                    
+                    <h3>Display Settings</h3>
+                    <div class="settings-section">
                         <div class="setting-group">
                             <label for="showWpm">Show WPM (Typing Speed)</label>
                             <input type="checkbox" id="showWpm" checked>
@@ -148,14 +322,27 @@
                                 <option value="24">24-hour</option>
                             </select>
                         </div>
+                        <div class="setting-group">
+                            <label for="brightnessLevel">Screen Brightness</label>
+                            <div class="slider-row">
+                                <input type="range" id="brightnessLevel" min="0" max="100" value="100">
+                                <span class="slider-value" id="brightnessLevelValue">100%</span>
+                            </div>
+                            <small class="help-text">Adjust TFT backlight level (applies on Apply/Save)</small>
+                        </div>
                     </div>
                     
-                    <h3>😴 Sleep Settings</h3>
+                    <h3>Sleep Settings</h3>
                     <div class="settings-section">
                         <div class="setting-group">
                             <label for="sleepTimeout">Cat Sleep Timeout (minutes)</label>
                             <input type="number" id="sleepTimeout" min="1" max="60" value="5">
                             <small class="help-text">How long to wait before cat goes to sleep when no typing detected</small>
+                        </div>
+                        <div class="setting-group">
+                            <label for="autoDimTimeout">Auto Dim Brightness After (minutes)</label>
+                            <input type="number" id="autoDimTimeout" min="0" max="240" value="5">
+                            <small class="help-text" id="autoDimTimeoutHelp">0 disables auto dimming</small>
                         </div>
                     </div>
                 </div>

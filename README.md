@@ -54,19 +54,22 @@ This board includes:
 
 ### Desktop Application Setup
 
-#### 🍎 For Mac Users
-1. **Download** the Mac DMG file from [GitHub Releases](https://github.com/vostoklabs/bongo_cat_monitor/releases)
-2. **Follow** our detailed [Mac Installation Guide](bongo-cat-electron/MAC_USER_GUIDE.md)
-3. **Enjoy** your Bongo Cat with native Mac integration!
+#### 🍎 For Mac Users (unsigned build)
+1. **Download** the latest `Bongo Cat*.dmg` from [GitHub Releases](https://github.com/vostoklabs/bongo_cat_monitor/releases).
+2. **Open the DMG**, then drag `Bongo Cat.app` into `Applications`.
+3. Because the app is unsigned, **right-click → Open** the first time to bypass Gatekeeper and grant keyboard accessibility permissions when prompted.
+4. Launch the app and connect your ESP32.
 
 #### 🪟 For Windows Users  
-1. **Download** the PC application archive: `BongoCat_v1.0.0_Windows.zip`
-2. **Extract** the ZIP file to a temporary folder
-3. **Run** `BongoCat_Setup.exe` from the extracted files
-4. **Install** and run the application
-5. The app will **automatically find and connect** to your ESP32 board
-6. **Check system tray** - the app runs in the background
-7. **Right-click tray icon** to access settings and configure display options
+1. **Download** `Bongo Cat Setup*.exe` from the Releases page.
+2. **Run the installer** (it will request administrator access so sensors and LibreHardwareMonitor work correctly).
+3. Follow the guided installer, launch the app, and pair it with your ESP32.
+4. Use the system tray icon to reach settings after installation.
+
+#### 🐧 For Linux Users
+1. **Download** the `Bongo Cat*.AppImage` artifact from Releases.
+2. Make it executable: `chmod +x Bongo\ Cat*.AppImage`.
+3. Run it (`./Bongo\ Cat*.AppImage`). If hardware sensors or serial ports need elevated access, run with `sudo` or install an appropriate udev rule for your board.
 
 ## 📁 Project Structure
 

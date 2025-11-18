@@ -10,7 +10,8 @@
     "build:mac": "electron-builder --mac",
     "build:win": "electron-builder --win",
     "build:linux": "electron-builder --linux",
-    "dist": "electron-builder --publish=never"
+    "dist": "electron-builder --publish=never",
+    "postinstall": "node scripts/check-mac-helper.js"
   },
   "keywords": [
     "bongo-cat",
@@ -26,13 +27,21 @@
     "electron-builder": "^24.9.1"
   },
   "dependencies": {
+    "adm-zip": "^0.5.16",
     "electron-store": "^8.1.0",
     "keypress": "^0.2.1",
     "node-global-key-listener": "^0.3.0",
     "serialport": "^12.0.0",
+    "sharp": "^0.34.3",
     "systeminformation": "^5.21.22"
   },
   "build": {
+    "icon": "assets/icons/icon.png",
+    "asar": true,
+    "asarUnpack": [
+      "build/LibreHardwareMonitor/**",
+      "node_modules/node-global-key-listener/bin/**"
+    ],
     "appId": "com.bongocat.electron",
     "productName": "Bongo Cat",
     "directories": {
@@ -47,6 +56,7 @@
       "node_modules/**/*"
     ],
     "mac": {
+      "icon": "assets/icons/icon.png",
       "category": "public.app-category.utilities",
       "target": [
         {
@@ -61,9 +71,29 @@
       "entitlementsInherit": "build/entitlements.mac.plist"
     },
     "win": {
-      "target": "nsis"
+      "target": "nsis",
+      "icon": "assets/icons/icon.png",
+      "requestedExecutionLevel": "requireAdministrator",
+      "publisherName": "Bongo Cat Team",
+      "extraResources": [
+        {
+          "from": "build/LibreHardwareMonitor",
+          "to": "LibreHardwareMonitor",
+          "filter": [
+            "**/*"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": true,
+      "allowElevation": true,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true
     },
     "linux": {
+      "icon": "assets/icons/icon.png",
       "target": "AppImage"
     }
   },

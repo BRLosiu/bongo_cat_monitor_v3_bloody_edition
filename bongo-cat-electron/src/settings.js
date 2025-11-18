@@ -8,7 +8,7 @@ class SettingsManager {
     constructor() {
         // Initialize electron-store with schema validation
         this.store = new Store({
-            name: 'bongo-cat-settings',
+            name: 'bongo-cat-settings-v2',
             schema: {
                 updateInterval: {
                     type: 'number',
@@ -32,12 +32,43 @@ class SettingsManager {
                     type: 'string',
                     default: ''
                 },
+                appearance: {
+                    type: 'object',
+                    properties: {
+                        skin: { type: 'string', default: 'stock' },
+                        element: { type: 'string', default: '' },
+                        rememberOnStartup: { type: 'boolean', default: true }
+                    },
+                    default: {
+                        skin: 'stock',
+                        element: '',
+                        rememberOnStartup: true
+                    }
+                },
+                displayBrightness: {
+                    type: 'number',
+                    minimum: 0,
+                    maximum: 100,
+                    default: 100
+                },
+                autoDimTimeout: {
+                    type: 'number',
+                    minimum: 0,
+                    maximum: 240,
+                    default: 5
+                },
+                skinTier: {
+                    type: 'number',
+                    minimum: 1,
+                    maximum: 3,
+                    default: 1
+                },
                 esp32Settings: {
                     type: 'object',
                     properties: {
                         baudRate: {
                             type: 'number',
-                            default: 115200
+                            default: 921600
                         },
                         timeout: {
                             type: 'number',
@@ -49,7 +80,7 @@ class SettingsManager {
                         }
                     },
                     default: {
-                        baudRate: 115200,
+                        baudRate: 921600,
                         timeout: 1000,
                         autoReconnect: true
                     }
@@ -82,8 +113,10 @@ class SettingsManager {
             minimizeToTray: true,
             startMinimized: false,
             lastUsedPort: '',
+            displayBrightness: 100,
+            autoDimTimeout: 5,
             esp32Settings: {
-                baudRate: 115200,
+                baudRate: 921600,
                 timeout: 1000,
                 autoReconnect: true
             }
@@ -157,7 +190,7 @@ class SettingsManager {
      */
     getESP32Settings() {
         return this.get('esp32Settings', {
-            baudRate: 115200,
+            baudRate: 921600,
             timeout: 1000,
             autoReconnect: true
         });
@@ -170,6 +203,41 @@ class SettingsManager {
         const currentESP32Settings = this.getESP32Settings();
         const updatedESP32Settings = { ...currentESP32Settings, ...esp32Settings };
         return this.set('esp32Settings', updatedESP32Settings);
+    }
+
+    /**
+     * Appearance settings (skin/element)
+     */
+    getAppearance() {
+        return this.get('appearance', { skin: 'stock', element: '', rememberOnStartup: true });
+    }
+
+    setAppearance(appearance) {
+        const current = this.getAppearance();
+        const updated = { ...current, ...(appearance || {}) };
+        return this.set('appearance', {
+            skin: updated.skin || 'stock',
+            element: updated.element || '',
+            rememberOnStartup: updated.rememberOnStartup !== false
+        });
+    }
+
+    /**
+     * Skin tier access helpers
+     */
+    getSkinTier() {
+        const tier = this.get('skinTier', 1);
+        if (typeof tier !== 'number' || Number.isNaN(tier)) {
+            return 1;
+        }
+        if (tier < 1) return 1;
+        if (tier > 3) return 3;
+        return Math.floor(tier);
+    }
+
+    setSkinTier(tier) {
+        const normalized = Math.max(1, Math.min(3, Math.floor(Number(tier) || 1)));
+        return this.set('skinTier', normalized);
     }
 
     /**

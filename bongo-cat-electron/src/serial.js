@@ -12,15 +12,23 @@ class ESP32SerialManager {
         this.parser = null;
         this.isConnected = false;
         this.currentPortPath = null;
+        this.currentBaudRate = null;
         this.reconnectAttempts = 0;
         this.maxReconnectAttempts = 3;
         this.reconnectTimer = null;
         
-        // Command queue for reliable transmission
-        this.commandQueue = [];
-        this.isProcessingQueue = false;
-        this.lastCommandTime = 0;
-        this.minCommandInterval = 50; // 50ms between commands to prevent ESP32 overload
+        // DUAL-QUEUE SYSTEM: Fix command flooding and animation freezes
+        this.highPriorityQueue = [];    // Animations, WPM - 20ms intervals
+        this.lowPriorityQueue = [];     // Stats, settings - 150ms intervals
+        this.isProcessingQueues = false;
+        this.lastHighPriorityTime = 0;
+        this.lastLowPriorityTime = 0;
+        this.highPriorityInterval = 10;   // Faster lane for uploads/animations
+        this.lowPriorityInterval = 500;   // Keep conservative for stats/settings
+        
+        // Command rate monitoring for performance analysis
+        this.commandCount = 0;
+        this.lastRateCheck = Date.now();
         
         // Animation state tracking
         this.streakModeActive = false;
@@ -74,7 +82,7 @@ class ESP32SerialManager {
             }
 
             const config = {
-                baudRate: options.baudRate || 115200,
+                baudRate: options.baudRate || 921600,
                 dataBits: 8,
                 stopBits: 1,
                 parity: 'none',
@@ -110,6 +118,7 @@ class ESP32SerialManager {
 
             this.currentPortPath = portPath;
             this.isConnected = true;
+            this.currentBaudRate = config.baudRate;
             this.reconnectAttempts = 0;
 
             // Wait for ESP32 to restart (critical for proper communication)
@@ -121,6 +130,20 @@ class ESP32SerialManager {
 
             // Send initial sync
             await this.sendInitialSync();
+
+            // Probe responsiveness and auto-fallback baud if needed
+            const responsive = await this.probeDeviceResponsive(1500);
+            if (!responsive) {
+                const altBaud = (config.baudRate === 921600) ? 115200 : 921600;
+                console.warn(`No response detected at ${config.baudRate} baud. Trying fallback baud ${altBaud}...`);
+                await this.reopenWithBaud(portPath, { ...config, baudRate: altBaud });
+                const responsiveAfter = await this.probeDeviceResponsive(2000);
+                if (!responsiveAfter) {
+                    console.warn('ESP32 still not responding after baud fallback. Continuing anyway.');
+                } else {
+                    console.log(`✅ Baud fallback successful: now using ${altBaud}`);
+                }
+            }
 
             // Emit connection event
             this.eventEmitter.emit('connection-change', {
@@ -137,6 +160,58 @@ class ESP32SerialManager {
             
             throw new Error(`Connection failed: ${error.message}`);
         }
+    }
+
+    async reopenWithBaud(portPath, config) {
+        await this.cleanup();
+        console.log(`Re-opening port ${portPath} at baud ${config.baudRate}...`);
+        this.port = new SerialPort({ path: portPath, ...config });
+        this.parser = this.port.pipe(new ReadlineParser({ delimiter: '\n' }));
+        this.setupEventHandlers();
+        await new Promise((resolve, reject) => {
+            this.port.on('open', () => resolve());
+            this.port.on('error', (error) => reject(error));
+        });
+        this.currentPortPath = portPath;
+        this.isConnected = true;
+        this.currentBaudRate = config.baudRate;
+        this.reconnectAttempts = 0;
+        console.log('Waiting 1.5 seconds after baud change...');
+        await this.sleep(1500);
+        try { await this.sendTestPing(); } catch {}
+        try { await this.sendInitialSync(); } catch {}
+    }
+
+    async probeDeviceResponsive(timeoutMs = 1500) {
+        // Probe using PING/PONG since skin commands are removed
+        try { await this.sendCommand('PING', 'high'); } catch {}
+        return await this.waitForResponsePrefixes(['PONG', 'READY:', 'UPLOAD_', 'FILE_', 'SESSION_'], timeoutMs)
+            .catch(() => false);
+    }
+
+    waitForResponsePrefixes(prefixes, timeoutMs = 1000) {
+        return new Promise((resolve, reject) => {
+            let timeoutId;
+            const onData = (data) => {
+                if (prefixes.some((p) => data.includes(p))) {
+                    cleanup();
+                    resolve(true);
+                }
+            };
+            const cleanup = () => {
+                if (timeoutId) clearTimeout(timeoutId);
+                if (this.eventEmitter) this.eventEmitter.removeListener('serial-data', onData);
+            };
+            if (!this.eventEmitter) {
+                reject(new Error('EventEmitter not initialized'));
+                return;
+            }
+            this.eventEmitter.on('serial-data', onData);
+            timeoutId = setTimeout(() => {
+                cleanup();
+                reject(new Error('No matching serial response within timeout'));
+            }, timeoutMs);
+        });
     }
 
     /**
@@ -216,88 +291,220 @@ class ESP32SerialManager {
     }
 
     /**
-     * Send command to ESP32
+     * Send command to ESP32 with automatic priority detection
      */
-    async sendCommand(command) {
+    async sendCommand(command, priority = null) {
         return new Promise((resolve, reject) => {
             if (!this.isConnected || !this.port) {
                 reject(new Error('Not connected to ESP32'));
                 return;
             }
 
-            // Add to command queue
-            this.commandQueue.push({ command, resolve, reject });
-            this.processCommandQueue();
+            // Auto-detect priority if not specified
+            const commandPriority = priority || this.getCommandPriority(command);
+            const queueItem = { command, resolve, reject, priority: commandPriority };
+
+            // Add to appropriate queue with coalescing for stats
+            if (commandPriority === 'high') {
+                this.highPriorityQueue.push(queueItem);
+            } else {
+                // LOW PRIORITY: Coalesce stats commands (keep only most recent)
+                if (command.startsWith('STATS_DATA:') || command.startsWith('STATS_CONFIG:')) {
+                    // Remove any existing stats commands of the same type
+                    const commandType = command.split(':')[0];
+                    this.lowPriorityQueue = this.lowPriorityQueue.filter(item => 
+                        !item.command.startsWith(commandType + ':')
+                    );
+                    console.log('📊 COALESCING: Replaced stale', commandType, 'command');
+                }
+                this.lowPriorityQueue.push(queueItem);
+            }
+
+            this.processCommandQueues();
         });
     }
 
     /**
-     * Process command queue with rate limiting
+     * Determine command priority based on command type
      */
-    async processCommandQueue() {
-        if (this.isProcessingQueue || this.commandQueue.length === 0) {
-            return;
+    getCommandPriority(command) {
+        // HIGH PRIORITY: Animations and WPM (critical for smooth display)
+        if (command.startsWith('WPM:') || 
+            command.startsWith('SPEED:') || 
+            command.startsWith('STREAK_') || 
+            command.startsWith('ANIM:') ||
+            command.startsWith('STOP')) {
+            return 'high';
+        }
+        
+        // HIGH PRIORITY: Keypress-driven animation commands (immediate visual feedback)
+        if (command.startsWith('PAW_FRAME:') ||
+            command === 'PAW_IDLE' ||
+            command === 'KEYPRESS_EFFECTS_ON' ||
+            command === 'KEYPRESS_EFFECTS_OFF' ||
+            command === 'KEYPRESS_HAPPY_ON' ||
+            command === 'KEYPRESS_HAPPY_OFF') {
+            return 'high';
+        }
+        
+        // Treat upload protocol commands as HIGH to avoid low-queue throttling
+        if (command.startsWith('SKIN_UPLOAD_START:') ||
+            command.startsWith('SKIN_FILE_START:') ||
+            command.startsWith('SFD:') ||
+            command.startsWith('SKIN_FILE_END:') ||
+            command.startsWith('SKIN_UPLOAD_COMPLETE:') ||
+            command.startsWith('UPLOAD_START:') ||
+            command.startsWith('FILE_START:') ||
+            command.startsWith('CHUNK:') ||
+            command.startsWith('FILE_END:') ||
+            command.startsWith('UPLOAD_END:')) {
+            return 'high';
         }
 
-        this.isProcessingQueue = true;
-
-        while (this.commandQueue.length > 0) {
-            const { command, resolve, reject } = this.commandQueue.shift();
-
-            try {
-                // Rate limiting
-                const now = Date.now();
-                const timeSinceLastCommand = now - this.lastCommandTime;
-                if (timeSinceLastCommand < this.minCommandInterval) {
-                    await this.sleep(this.minCommandInterval - timeSinceLastCommand);
-                }
-
-                // Send command
-                const fullCommand = `${command}\n`;
-                await new Promise((writeResolve, writeReject) => {
-                    this.port.write(fullCommand, (error) => {
-                        if (error) {
-                            writeReject(error);
-                        } else {
-                            writeResolve();
-                        }
-                    });
-                });
-
-                this.lastCommandTime = Date.now();
-                // Reduced logging - only log important commands
-        if (command.includes('PING') || command.includes('TIME:') || command.startsWith('DISPLAY:')) {
-            console.log(`Sent to ESP32: ${command}`);
-        }
-                resolve();
-
-            } catch (error) {
-                console.error(`Failed to send command ${command}:`, error);
-                reject(error);
-            }
-        }
-
-        this.isProcessingQueue = false;
+        // LOW PRIORITY: Stats and settings (can be delayed)
+        return 'low';
     }
 
     /**
-     * Send combined stats to ESP32 using original engine.py protocol
+     * Process both command queues with priority-based timing
+     */
+    async processCommandQueues() {
+        if (this.isProcessingQueues) {
+            return;
+        }
+
+        this.isProcessingQueues = true;
+
+        try {
+            const now = Date.now();
+
+            // Process HIGH PRIORITY queue first (animations, WPM)
+            if (this.highPriorityQueue.length > 0) {
+                const timeSinceLastHigh = now - this.lastHighPriorityTime;
+                if (timeSinceLastHigh >= this.highPriorityInterval) {
+                    const { command, resolve, reject } = this.highPriorityQueue.shift();
+                    try {
+                        await this.sendCommandNow(command, 'HIGH');
+                        this.lastHighPriorityTime = Date.now();
+                        resolve && resolve();
+                    } catch (error) {
+                        console.error('Failed high priority command:', error);
+                        this.lastHighPriorityTime = Date.now();
+                        reject && reject(error);
+                    }
+                }
+            }
+
+            // Process LOW PRIORITY queue (stats, settings) - less frequently
+            if (this.lowPriorityQueue.length > 0) {
+                const timeSinceLastLow = now - this.lastLowPriorityTime;
+                if (timeSinceLastLow >= this.lowPriorityInterval) {
+                    const { command, resolve, reject } = this.lowPriorityQueue.shift();
+                    try {
+                        await this.sendCommandNow(command, 'LOW');
+                        this.lastLowPriorityTime = Date.now();
+                        resolve && resolve();
+                    } catch (error) {
+                        console.error('Failed low priority command:', error);
+                        this.lastLowPriorityTime = Date.now();
+                        reject && reject(error);
+                    }
+                }
+            }
+
+        } catch (error) {
+            console.error('Queue processing error:', error);
+        } finally {
+            this.isProcessingQueues = false;
+
+            // Continue processing if there are more commands
+            if (this.highPriorityQueue.length > 0 || this.lowPriorityQueue.length > 0) {
+                setTimeout(() => this.processCommandQueues(), 10);
+            }
+        }
+    }
+
+    /**
+     * Send command immediately (used by queue processor)
+     */
+    async sendCommandNow(command, priority) {
+        try {
+            const fullCommand = `${command}\n`;
+            await new Promise((resolve, reject) => {
+                this.port.write(fullCommand, (error) => {
+                    if (error) {
+                        reject(error);
+                    } else {
+                        resolve();
+                    }
+                });
+            });
+
+            // Enhanced logging with priority and rate monitoring
+            this.commandCount++;
+            const now = Date.now();
+            if (now - this.lastRateCheck > 5000) { // Every 5 seconds
+                const commandsPerSecond = this.commandCount / 5;
+
+                this.commandCount = 0;
+                this.lastRateCheck = now;
+            }
+            
+            if (priority === 'HIGH' || command.includes('PING') || command.includes('TIME:')) {
+                console.log(`📡 [${priority}] ${command}`);
+            }
+
+        } catch (error) {
+            console.error(`Failed to send ${priority} command ${command}:`, error);
+            throw error;
+        }
+    }
+
+    /**
+     * Send combined stats to ESP32 using new enhanced protocol
      */
     async sendCombinedStats(systemStats, typingStats) {
         try {
-            const cpu = Math.round(systemStats.cpu || 0);
-            const ram = Math.round(systemStats.memory || 0);
             const wpm = Math.round(typingStats.wpm || 0);
             
-            // Use original engine.py format: STATS:CPU:X,RAM:Y,WPM:Z
-            const statsCommand = `STATS:CPU:${cpu},RAM:${ram},WPM:${wpm}`;
-            await this.sendCommand(statsCommand);
+            const wpmCommand = `WPM:${wpm}`;
+            await this.sendCommand(wpmCommand);
             
-            // Send animation commands based on WPM
+            // Send animation commands based on WPM  
             await this.sendAnimationCommands(wpm, typingStats.isActive || false);
             
         } catch (error) {
             console.error('Failed to send combined stats:', error);
+        }
+    }
+
+    /**
+     * Configure dynamic stats display on ESP32
+     * @param {Array} selectedStats - Array of stat names to display
+     */
+    async sendStatsConfiguration(selectedStats) {
+        try {
+            const config = selectedStats.join(',');
+            await this.sendCommand(`STATS_CONFIG:${config}`);
+            console.log('📊 Sent stats configuration:', config);
+        } catch (error) {
+            console.error('Failed to send stats configuration:', error);
+        }
+    }
+
+    /**
+     * Send dynamic stats data to ESP32
+     * @param {Object} statsData - Object containing stat values
+     */
+    async sendDynamicStats(statsData) {
+        try {
+            const values = Object.values(statsData).map(val => 
+                typeof val === 'number' ? Math.round(val * 10) / 10 : val
+            );
+            const data = values.join(',');
+            await this.sendCommand(`STATS_DATA:${data}`);
+        } catch (error) {
+            console.error('Failed to send dynamic stats:', error);
         }
     }
 
@@ -373,22 +580,6 @@ class ESP32SerialManager {
     }
 
     /**
-     * Send system stats to ESP32 (legacy method)
-     */
-    async sendSystemStats(stats) {
-        // This is now handled by sendCombinedStats
-        console.log('Legacy sendSystemStats called - use sendCombinedStats instead');
-    }
-
-    /**
-     * Send typing stats to ESP32 (legacy method)
-     */
-    async sendTypingStats(stats) {
-        // This is now handled by sendCombinedStats
-        console.log('Legacy sendTypingStats called - use sendCombinedStats instead');
-    }
-
-    /**
      * Send current time to ESP32
      */
     async sendTimeUpdate() {
@@ -411,13 +602,7 @@ class ESP32SerialManager {
         try {
             console.log('Sending display settings to ESP32:', settings);
             
-            // Send individual display setting commands using Arduino expected format
-            await this.sendCommand(`DISPLAY_CPU:${settings.showCpu ? 'ON' : 'OFF'}`);
-            await this.sleep(50);
-            
-            await this.sendCommand(`DISPLAY_RAM:${settings.showRam ? 'ON' : 'OFF'}`);
-            await this.sleep(50);
-            
+            // Only send commands that the firmware currently supports.
             await this.sendCommand(`DISPLAY_WPM:${settings.showWpm ? 'ON' : 'OFF'}`);
             await this.sleep(50);
             
@@ -507,8 +692,9 @@ class ESP32SerialManager {
      */
     async cleanup() {
         this.isConnected = false;
-        this.commandQueue = [];
-        this.isProcessingQueue = false;
+        this.highPriorityQueue = [];
+        this.lowPriorityQueue = [];
+        this.isProcessingQueues = false;
         
         if (this.parser) {
             this.parser.removeAllListeners();
@@ -544,7 +730,9 @@ class ESP32SerialManager {
         return {
             isConnected: this.isConnected,
             port: this.currentPortPath,
-            queueLength: this.commandQueue.length
+            queueLength: (this.highPriorityQueue?.length || 0) + (this.lowPriorityQueue?.length || 0),
+            highPriorityQueue: this.highPriorityQueue?.length || 0,
+            lowPriorityQueue: this.lowPriorityQueue?.length || 0
         };
     }
 }
