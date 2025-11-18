@@ -140,14 +140,14 @@ static const sprite_swap_entry_t kSpriteSwapTable[] = {
     { &sleepy2, true },
     { &sleepy3, true },
 
-    // Siamese skin (new export requires byte swap)
-    { &siamese_standardbody1, true },
-    { &siamese_bodyeartwitch, true },
-    { &siamese_stock_face, true },
-    { &siamese_happy_face, true },
-    { &siamese_leftpawdown, true },
-    { &siamese_rightpawdown, true },
-    { &siamese_twopawsup, true },
+    // Siamese skin (exports already little-endian; skip swap)
+    { &siamese_standardbody1, false },
+    { &siamese_bodyeartwitch, false },
+    { &siamese_stock_face, false },
+    { &siamese_happy_face, false },
+    { &siamese_leftpawdown, false },
+    { &siamese_rightpawdown, false },
+    { &siamese_twopawsup, false },
 
     // Cyber skin (already little-endian, no swap)
     { &cyber_standardbody1, false },

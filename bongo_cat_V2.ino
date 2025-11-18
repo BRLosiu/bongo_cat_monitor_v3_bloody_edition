@@ -1580,25 +1580,6 @@ void handleSerialCommands() {
             markActivity();
         }
             
-        // V2 SKIN MANAGEMENT COMMANDS (Legacy - commented out)
-        /*
-        } else if (command == "SKIN_LIST") {
-            v2_list_available_skins();
-        */
-            
-        /*
-        // Legacy SKIN_LOAD handler - commented out
-        } else if (command.startsWith("SKIN_LOAD:")) {
-            String skin_name = command.substring(10);
-            if (v2_load_skin(skin_name.c_str())) {
-                Serial.println("✅ SKIN_LOADED:" + skin_name);
-                // Refresh current sprites in sprite manager
-                sprite_manager_init(&sprite_manager);
-            } else {
-                Serial.println("❌ SKIN_LOAD_FAILED:" + skin_name);
-            }
-        */
-            
     }
 }
 

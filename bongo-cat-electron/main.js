@@ -80,9 +80,9 @@ if (isDev) {
 
 // Skin tier configuration
 const SKIN_TIERS = {
-  1: ['stock', 'demon'],
-  2: ['stock', 'demon', 'siamese'],
-  3: ['stock', 'demon', 'siamese', 'cyber']
+  1: ['stock'],
+  2: ['stock', 'siamese'],
+  3: ['stock', 'siamese', 'demon', 'cyber']
 };
 
 const SKIN_PASSWORDS = {

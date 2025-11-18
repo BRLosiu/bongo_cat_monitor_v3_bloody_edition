@@ -467,10 +467,8 @@ class ESP32SerialManager {
         try {
             const wpm = Math.round(typingStats.wpm || 0);
             
-            // For now, send WPM using legacy format to maintain functionality
-            // TODO: Replace with dynamic stats system in Phase 2
-            const wmpCommand = `WPM:${wpm}`;
-            await this.sendCommand(wmpCommand);
+            const wpmCommand = `WPM:${wpm}`;
+            await this.sendCommand(wpmCommand);
             
             // Send animation commands based on WPM  
             await this.sendAnimationCommands(wpm, typingStats.isActive || false);
@@ -579,22 +577,6 @@ class ESP32SerialManager {
         const speed = maxSpeed - (normalized * (maxSpeed - minSpeed));
         
         return Math.max(Math.min(Math.round(speed), maxSpeed), minSpeed);
-    }
-
-    /**
-     * Send system stats to ESP32 (legacy method)
-     */
-    async sendSystemStats(stats) {
-        // This is now handled by sendCombinedStats
-        console.log('Legacy sendSystemStats called - use sendCombinedStats instead');
-    }
-
-    /**
-     * Send typing stats to ESP32 (legacy method)
-     */
-    async sendTypingStats(stats) {
-        // This is now handled by sendCombinedStats
-        console.log('Legacy sendTypingStats called - use sendCombinedStats instead');
     }
 
     /**

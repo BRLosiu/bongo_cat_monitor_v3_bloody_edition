@@ -8,7 +8,7 @@ class SettingsManager {
     constructor() {
         // Initialize electron-store with schema validation
         this.store = new Store({
-            name: 'bongo-cat-settings',
+            name: 'bongo-cat-settings-v2',
             schema: {
                 updateInterval: {
                     type: 'number',
