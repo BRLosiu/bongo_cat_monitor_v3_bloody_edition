@@ -1,10 +1,6 @@
-# 🐱 Bongo Cat ESP32 - Your Cute Digital Typing Companion
 
-![Bongo Cat](web%20resources/cat1.png)
 
-Bongo Cat is a cute digital pet that lives on your desk and types along with you! This ESP32-based project displays a charming cat that responds to your typing speed, shows system statistics (CPU, RAM, WPM), and features adorable animations that bring joy to your workspace.
-
-## ✨ Features
+##  Features
 
 - **Real-time Typing Detection** - Cat types faster when you type faster
 - **System Monitoring** - Displays CPU usage, RAM usage, and current time
@@ -16,28 +12,18 @@ Bongo Cat is a cute digital pet that lives on your desk and types along with you
 - **Open Source** - Complete source code available
 - **Easy Assembly** - No soldering required, around $10 to build
 
-## 🎉 **NEW: Mac Support Available!** 
+ 
 
-🍎 **Mac users can now enjoy Bongo Cat!** We've added full macOS support with:
-- **Native Mac app** - Download and install like any other Mac application
-- **Universal binary** - Works on both Intel and Apple Silicon Macs
-- **Easy installation** - Simple drag-and-drop setup with step-by-step guide
-- **Proper permissions** - Seamless integration with macOS security
+
 
 📥 **[Download for Mac](https://github.com/vostoklabs/bongo_cat_monitor/releases)** | 📖 **[Mac Installation Guide](bongo-cat-electron/MAC_USER_GUIDE.md)**
 
 ## 🛒 Hardware Requirements
 
-You'll need an **ESP32 board with 2.4 inch TFT display**. We used this board:
+You'll need an **ESP32 board with 2.4 inch TFT display**. I used this board:
 
 **[ESP32-2432S028R 2.4" TFT Display Board](https://www.aliexpress.com/item/1005008176009397.html?spm=a2g0o.order_list.order_list_main.4.5abc1802ZwAPQo)**
 
-This board includes:
-- ESP32-WROOM-32 module
-- 2.4" ILI9341 TFT LCD (240x320 resolution)
-- Touch screen capability
-- USB-C connector
-- All necessary components integrated
 
 ## 🚀 Quick Start
 
@@ -115,7 +101,7 @@ This board includes:
 └── 📄 LICENSE.txt            # MIT License
 ```
 
-## 🎨 Animation System
+##  Animation System
 
 The Bongo Cat features a sophisticated animation system with multiple states:
 
@@ -125,19 +111,10 @@ The Bongo Cat features a sophisticated animation system with multiple states:
 - **Sleep Mode**: Peaceful sleeping animations when inactive
 - **Special Effects**: Click effects and transitions
 
-### Animation Examples
-| State | Speed | Description |
-|-------|-------|-------------|
-| ![Typing](web%20resources/typing.gif) | Normal | Regular typing animation |
-| ![Fast Typing](web%20resources/typing%20fast.gif) | Fast | High-speed typing animation |
-| ![Sleeping](web%20resources/sleeping.gif) | Idle | Sleep mode when inactive |
 
-### Adding Custom Animations
-1. Create your sprite data in the `animations/` folder
-2. Update `animations_sprites.h` with new sprite definitions
-3. Modify the animation logic in `bongo_cat.ino`
 
-## ⚙️ Configuration
+
+##  Configuration
 
 ### TFT_eSPI Library Setup
 The `User_Setup.h` file contains the display configuration for your specific ESP32 board:
@@ -188,18 +165,7 @@ The `lv_conf.h` file configures the LVGL graphics library:
 - **Windows**: Use `installer.nsi` with NSIS
 - **Executable**: Use `bongo_cat.spec` with PyInstaller
 
-## 🎯 PC Application Features
 
-### System Tray Integration
-![Tray Screenshot](web%20resources/tray%20screenshot.png)
-
-The application runs quietly in your system tray and provides:
-- Automatic ESP32 detection and connection
-- Real-time data transmission
-- System resource monitoring
-
-### Settings Configuration
-![Settings](web%20resources/settings.png)
 
 Customize your Bongo Cat experience:
 - **Display Options**: Choose what information to show
@@ -212,22 +178,6 @@ Customize your Bongo Cat experience:
 You can download and 3D print the standing case for this project. It contains .step, .stl and .3mf files available in the 3D printing folder of this repo or from MakerWorld.
 
 
-## 🤝 Contributing
-
-We welcome contributions! Here's how to help:
-
-1. **Fork** the repository
-2. **Create** a feature branch
-3. **Make** your changes
-4. **Test** thoroughly
-5. **Submit** a pull request
-
-### Areas for Contribution
-- New animations and sprites
-- Additional display layouts
-- Case designs and 3D models
-- Code optimizations
-- Documentation improvements
 
 ## 📝 License
 
@@ -237,10 +187,8 @@ This project is licensed under the MIT License - see the [LICENSE.txt](LICENSE.t
 
 - Original Bongo Cat meme creators
 
-## 📞 Support
 
 
-- **Web Flasher**: [https://vostoklabs.github.io/Bongo_cat_webflasher/](https://vostoklabs.github.io/Bongo_cat_webflasher/)
 
 ---
 
