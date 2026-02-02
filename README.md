@@ -16,7 +16,7 @@
 
 
 
-📥 **[Download for Mac](https://github.com/vostoklabs/bongo_cat_monitor/releases)** | 📖 **[Mac Installation Guide](bongo-cat-electron/MAC_USER_GUIDE.md)**
+
 
 ## 🛒 Hardware Requirements
 
@@ -28,7 +28,7 @@ You'll need an **ESP32 board with 2.4 inch TFT display**. I used this board:
 ## 🚀 Quick Start
 
 ### Option 1: Web Flasher (Recommended)
-1. **Flash the ESP32**: Visit our [Web Flasher](https://vostoklabs.github.io/Bongo_cat_webflasher/)
+1. **Flash the ESP32**: Visit our [Web Flasher](https://vostoklabs.github.io/Bongo_Cat_v2_webflasher/)
 2. **Connect your ESP32** board with 2.4 inch TFT display to your computer's USB port
 3. **Click "Connect"** and select your ESP32 device
 4. **Click "Install"** and wait for the process to complete
@@ -41,77 +41,21 @@ You'll need an **ESP32 board with 2.4 inch TFT display**. I used this board:
 ### Desktop Application Setup
 
 #### 🍎 For Mac Users (unsigned build)
-1. **Download** the latest `Bongo Cat*.dmg` from [GitHub Releases](https://github.com/vostoklabs/bongo_cat_monitor/releases).
+1. **Download** the latest `Bongo Cat*.dmg` 
 2. **Open the DMG**, then drag `Bongo Cat.app` into `Applications`.
 3. Because the app is unsigned, **right-click → Open** the first time to bypass Gatekeeper and grant keyboard accessibility permissions when prompted.
 4. Launch the app and connect your ESP32.
 
 #### 🪟 For Windows Users  
-1. **Download** `Bongo Cat Setup*.exe` from the Releases page.
+1. **Download** `Bongo Cat Setup*.exe`.
 2. **Run the installer** (it will request administrator access so sensors and LibreHardwareMonitor work correctly).
 3. Follow the guided installer, launch the app, and pair it with your ESP32.
 4. Use the system tray icon to reach settings after installation.
 
 #### 🐧 For Linux Users
-1. **Download** the `Bongo Cat*.AppImage` artifact from Releases.
+1. **Download** the `Bongo Cat*.AppImage` .
 2. Make it executable: `chmod +x Bongo\ Cat*.AppImage`.
 3. Run it (`./Bongo\ Cat*.AppImage`). If hardware sensors or serial ports need elevated access, run with `sudo` or install an appropriate udev rule for your board.
-
-## 📁 Project Structure
-
-```
-├── 📁 animations/              # Animation sprite data
-│   ├── 📁 body/               # Body movement animations
-│   ├── 📁 faces/              # Facial expressions
-│   ├── 📁 paws/               # Paw movement animations
-│   ├── 📁 effects/            # Special effects (clicks, sleep)
-│   ├── 📁 table/              # Table/background elements
-│   └── 📄 Animation guidelines.md
-├── 📁 bongo_cat_app/          # Desktop companion application (Windows)
-│   ├── 📄 main.py             # Application entry point
-│   ├── 📄 engine.py           # Core logic and serial communication
-│   ├── 📄 gui.py              # Settings GUI
-│   ├── 📄 tray.py             # System tray functionality
-│   ├── 📄 config.py           # Configuration management
-│   └── 📄 requirements_app.txt
-├── 📁 bongo-cat-electron/     # 🆕 Cross-platform Electron app (Mac & Windows)
-│   ├── 📄 main.js             # Main Electron process
-│   ├── 📄 MAC_USER_GUIDE.md   # Step-by-step Mac installation guide
-│   ├── 📁 renderer/           # UI components
-│   ├── 📁 src/                # Core functionality modules
-│   └── 📄 package.json        # Dependencies and build configuration
-├── 📁 BongoCat_Release/       # Windows installer package
-│   ├── 📄 BongoCat_Setup.exe  # Ready-to-install executable
-│   ├── 📄 README.md           # Installation instructions
-│   └── 📄 LICENSE.txt
-├── 📁 web resources/          # Web flasher assets
-│   ├── 🖼️ cat1.png, cat2.png   # High-quality cat images
-│   ├── 🎞️ typing.gif          # Typing animation examples
-│   ├── 🎞️ typing fast.gif     # Fast typing animation
-│   ├── 🎞️ sleeping.gif        # Sleep mode animation
-│   └── 📸 settings.png        # Screenshots for documentation
-├── 📁 3d_printing/            # 3D printable case files (coming soon)
-│   └── 📄 case.3mf            # 3MF format case file
-├── 📄 bongo_cat.ino           # Main ESP32 firmware
-├── 📄 animations_sprites.h    # Sprite data header
-├── 📄 lv_conf.h              # LVGL configuration
-├── 📄 User_Setup.h           # TFT_eSPI library configuration
-├── 📄 Free_Fonts.h           # Font definitions
-├── 📄 manifest.json          # Web flasher configuration
-└── 📄 LICENSE.txt            # MIT License
-```
-
-##  Animation System
-
-The Bongo Cat features a sophisticated animation system with multiple states:
-
-### Animation Categories
-- **Idle States**: Default cat expressions and subtle movements
-- **Typing States**: Paw movements that match your typing speed
-- **Sleep Mode**: Peaceful sleeping animations when inactive
-- **Special Effects**: Click effects and transitions
-
-
 
 
 ##  Configuration
