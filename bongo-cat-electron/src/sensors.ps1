@@ -60,6 +60,41 @@ function Read-Graphics($allHardware, $result) {
     }
 }
 
+# Versions of the app before 1.40.0 read the processor through the WinRing0 driver, which has a known security hole
+# (CVE-2020-14979). The sensor library loaded it as the service R0powershell from a file it put beside powershell.exe,
+# and when an installer closed the app the driver stayed behind. Nothing uses it any more, so it is unloaded and its
+# file is taken away: only this one service, only this one file, and only when they really are that driver.
+$oldDriverService = 'R0powershell'
+$oldDriverKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$oldDriverService"
+$oldDriverFile = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.sys'
+
+function Test-OldDriver($imagePath, $originalName) {
+    return "$imagePath" -like '*\WindowsPowerShell\v1.0\powershell.sys' -and "$originalName" -eq 'WinRing0.sys'
+}
+
+function Remove-OldDriver {
+    try {
+        $hasService = Test-Path $oldDriverKey
+        $hasFile = Test-Path $oldDriverFile
+        if (-not $hasService -and -not $hasFile) { return }
+        # A file that is gone already cannot say what it was; the service's own path then decides
+        $originalName = if ($hasFile) { (Get-Item $oldDriverFile -Force).VersionInfo.OriginalFilename } else { 'WinRing0.sys' }
+        if ($originalName -ne 'WinRing0.sys') { return }
+        if ($hasService) {
+            if (-not (Test-OldDriver (Get-ItemProperty $oldDriverKey).ImagePath $originalName)) { return }
+            foreach ($action in 'stop', 'delete') {
+                $null = Start-Process 'sc.exe' -ArgumentList $action, $oldDriverService -Wait -WindowStyle Hidden -PassThru
+            }
+        }
+        if ($hasFile) { Remove-Item $oldDriverFile -Force }
+        if ((Test-Path $oldDriverKey) -or (Test-Path $oldDriverFile)) { [Console]::Error.WriteLine('The old sensor driver is still there; it will be tried again at the next start') }
+        else { [Console]::Error.WriteLine('The old sensor driver was unloaded and its file taken away') }
+    } catch {
+        [Console]::Error.WriteLine("The old sensor driver stays for now: $_")
+    }
+}
+Remove-OldDriver
+
 $computer = $null
 try {
     Add-Type -Path (Join-Path $env:BONGO_SENSOR_LIBRARY 'HidSharp.dll')
@@ -70,6 +105,12 @@ try {
 } catch {
     [Console]::Error.WriteLine("Sensor library not available: $_")
     $computer = $null
+}
+
+# The library reads the processor through PawnIO, a system driver the user installs separately (https://pawnio.eu).
+# The WinRing0 driver that older versions of the library brought along (CVE-2020-14979) is no longer used.
+function Test-ProcessorDriver {
+    try { return [bool][LibreHardwareMonitor.PawnIo.PawnIo]::IsInstalled } catch { return $false }
 }
 
 # Most of what PowerShell and the sensor library load is needed only while starting.
@@ -92,7 +133,7 @@ try {
         try {
             $result.cpuTemperature = Read-HwinfoCpuTemperature
             if ($computer) {
-                # Without HWiNFO the CPU can only be read through a system driver, so it is loaded only then
+                # Without HWiNFO the CPU can only be read through a system driver, so it is asked for only then
                 if ($null -eq $result.cpuTemperature) {
                     if (-not $computer.IsCpuEnabled) { $computer.IsCpuEnabled = $true }
                     foreach ($cpu in $computer.Hardware | Where-Object { "$($_.HardwareType)" -eq 'Cpu' } | Select-Object -First 1) {
@@ -101,6 +142,8 @@ try {
                     }
                 }
                 Read-Graphics $computer.Hardware $result
+                # Said only when it is the reason for the missing reading, so that the app can tell the user what to install
+                if ($null -eq $result.cpuTemperature -and -not (Test-ProcessorDriver)) { $result.processorDriverMissing = $true }
             }
         } catch {
             [Console]::Error.WriteLine("Reading sensors failed: $_")
@@ -111,5 +154,5 @@ try {
         $null = $app.WaitForExit(2000)
     }
 } finally {
-    if ($computer) { $computer.Close() } # Also unloads the driver
+    if ($computer) { $computer.Close() }
 }

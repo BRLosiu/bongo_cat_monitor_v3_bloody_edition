@@ -55,6 +55,13 @@ English: [README.md](README.md)
 Instalator nie jest podpisany, więc Windows zapyta, czy go uruchomić. Aplikacja prosi o uprawnienia administratora:
 bez nich Windows nie daje jej ani temperatur, ani klawiszy naciskanych w innych programach.
 
+**Temperatura procesora** wymaga jednej z dwóch rzeczy: sterownika [PawnIO](https://pawnio.eu) albo działającego
+[HWiNFO](https://www.hwinfo.com) z włączoną pamięcią współdzieloną. Aplikacja ma w sobie oficjalny instalator PawnIO:
+gdy brakuje właśnie sterownika, „Więcej ustawień" mówi o tym, a kliknięcie **Zainstaluj sterownik** go uruchamia.
+Bez tego kliknięcia nic się nie instaluje, a kot i tak pokazuje całą resztę. Karta graficzna nie potrzebuje niczego
+dodatkowego. Od wersji 1.40.0 aplikacja nie ładuje już starego sterownika WinRing0, który ma znaną lukę
+bezpieczeństwa (CVE-2020-14979).
+
 Klawiszy słucha sama aplikacja, bez osobnego programu pomocniczego. Gdyby mimo to przeszkodził antywirus, kot
 przestaje stukać, a okno aplikacji mówi o tym i daje przycisk do ponownego sprawdzenia.
 

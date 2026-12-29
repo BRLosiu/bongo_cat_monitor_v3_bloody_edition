@@ -12,9 +12,21 @@ installer that is built from it carries some of that work inside. Each piece kee
 
 - **Electron** (with Chromium and Node.js), <https://www.electronjs.org>, MIT; Chromium and its parts under their own
   licences, which the installed app carries in `LICENSES.chromium.html`.
-- **LibreHardwareMonitorLib** and **HidSharp**, <https://github.com/LibreHardwareMonitor/LibreHardwareMonitor>,
+- **LibreHardwareMonitorLib** 0.9.6 and **HidSharp**, <https://github.com/LibreHardwareMonitor/LibreHardwareMonitor>,
   Mozilla Public License 2.0 (HidSharp: Apache License 2.0). Used unchanged, for reading temperatures.
-  Their source is at the address above.
+  Their source is at the address above. With the library come, also unchanged:
+  - **DiskInfoToolkit**, <https://github.com/Blacktempel/DiskInfoToolkit>, **RAMSPDToolkit**,
+    <https://github.com/Blacktempel/RAMSPDToolkit>, and **BlackSharp.Core**, <https://github.com/Blacktempel/BlackSharp>,
+    all Mozilla Public License 2.0;
+  - **System.Memory**, **System.Buffers**, **System.Numerics.Vectors** and
+    **System.Runtime.CompilerServices.Unsafe** by Microsoft, MIT;
+  - inside the library, small programs for the PawnIO driver from <https://github.com/namazso/PawnIO.Modules>,
+    GNU Lesser General Public License 2.1.
+
+- **PawnIO** by namazso, <https://pawnio.eu>, source at <https://github.com/namazso/PawnIO>, GNU General Public
+  License 2.0 with the exception written in its licence. The app carries the driver's official installer
+  (`PawnIO/PawnIO_setup.exe`, version 2.2.0, signed by its author), unchanged, and runs it only when the user
+  clicks "Install the driver" in the settings. The WinRing0 driver of earlier versions is no longer used.
 - **The upload tool** (`cat-update/flasher/cat-flasher.exe`): the script `bongo-cat-electron/flasher/cat_flasher.py`
   of this repository, packed with PyInstaller together with:
   - **esptool**, <https://github.com/espressif/esptool>, GNU General Public License v2 or later;

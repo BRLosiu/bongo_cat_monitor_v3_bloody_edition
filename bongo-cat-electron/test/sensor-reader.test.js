@@ -65,3 +65,39 @@ test('Windows runs the real script', { skip: process.platform !== 'win32' }, asy
     reader.stop();
     assert.deepEqual(Object.keys(readings).sort(), Object.keys(NOTHING).sort());
 });
+
+test('keeps the word that the processor driver is missing, so the app can say what to install', () => {
+    const { reader, children } = createReader();
+    reader.start();
+    children[0].stdout.emit('data', '{"cpuTemperature":null,"gpuUsage":7,"gpuTemperature":50,"processorDriverMissing":true}\n');
+    assert.equal(reader.latest().processorDriverMissing, true);
+    assert.equal(reader.latest().cpuTemperature, null);
+    children[0].stdout.emit('data', '{"cpuTemperature":61,"gpuUsage":7,"gpuTemperature":50}\n');
+    assert.equal(reader.latest().processorDriverMissing, undefined, 'the word goes away with the next reading');
+    reader.stop();
+});
+
+// The library is not kept in the repository; where it has been put into build/, it must load in the PowerShell that
+// Windows brings (5.1) and must not bring the WinRing0 driver of its older versions (CVE-2020-14979)
+const libraryDir = path.join(__dirname, '../build/LibreHardwareMonitor');
+const hasLibrary = process.platform === 'win32' && require('fs').existsSync(path.join(libraryDir, 'LibreHardwareMonitorLib.dll'));
+
+test('the sensor library in build/ loads in the real script', { skip: !hasLibrary }, async () => {
+    const warnings = []; const warn = console.warn; console.warn = (...words) => warnings.push(words.join(' '));
+    try {
+        const reader = new SensorReader({ libraryDir });
+        const received = new Promise((resolve) => { reader.receive = resolve; });
+        reader.start();
+        const readings = JSON.parse(await received);
+        reader.stop();
+        for (const key of Object.keys(NOTHING)) assert.ok(key in readings, key);
+        assert.deepEqual(warnings.filter((text) => /not available|failed/i.test(text)), []);
+    } finally { console.warn = warn; }
+});
+
+test('the sensor library in build/ no longer carries the WinRing0 driver', { skip: !hasLibrary }, () => {
+    const library = require('fs').readFileSync(path.join(libraryDir, 'LibreHardwareMonitorLib.dll'));
+    assert.equal(library.includes('WinRing0'), false);
+    assert.equal(library.includes(Buffer.from('WinRing0', 'utf16le')), false);
+    assert.ok(library.includes('PawnIo'), 'it speaks to the PawnIO driver instead');
+});

@@ -33,6 +33,13 @@ class SensorReader {
         this.child?.kill();
     }
 
+    /** Starts the script anew, for instance after a driver was installed: it finds out what is there only when starting */
+    restart() {
+        this.stop();
+        this.readings = NOTHING;
+        this.start();
+    }
+
     /** Latest values; null for the ones that cannot be read */
     latest() {
         return this.readings;

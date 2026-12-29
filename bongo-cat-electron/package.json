@@ -1,6 +1,6 @@
 {
   "name": "bongo-cat-electron",
-  "version": "1.39.1",
+  "version": "1.40.0",
   "description": "Cross-platform Bongo Cat desktop application for Mac and other platforms",
   "main": "main.js",
   "scripts": {
@@ -79,8 +79,14 @@
           "from": "build/LibreHardwareMonitor",
           "to": "LibreHardwareMonitor",
           "filter": [
-            "LibreHardwareMonitorLib.dll",
-            "HidSharp.dll"
+            "*.dll"
+          ]
+        },
+        {
+          "from": "build/PawnIO",
+          "to": "PawnIO",
+          "filter": [
+            "PawnIO_setup.exe"
           ]
         },
         {

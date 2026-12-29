@@ -792,14 +792,40 @@ async function openMore() {
   if (platform === 'win32') $('autostart').checked = await api.getAutostart();
 }
 
+// What the last try to install the processor driver ended with, shown for a while in place of the sensors' state
+const driverTry = { running: false, note: '', until: 0 };
+
 async function showSensors() {
-  const { cpu, gpu } = await api.getSensorStatus();
-  $('sensors').textContent = cpu && gpu ? 'Działają'
-    : cpu ? 'Procesor działa, karty nie widać' : gpu ? 'Karta działa, procesora nie widać' : 'Brak odczytu, próbuję dalej';
+  const { cpu, gpu, needsDriver, canInstallDriver } = await api.getSensorStatus();
+  if (cpu || Date.now() > driverTry.until) driverTry.note = '';
+  $('sensors').textContent = driverTry.running ? 'Instaluję sterownik…' : driverTry.note ? driverTry.note
+    : cpu && gpu ? 'Działają'
+    : cpu ? 'Procesor działa, karty nie widać'
+    : canInstallDriver ? 'Procesor: brakuje sterownika PawnIO'
+    : needsDriver ? 'Procesor: zainstaluj sterownik PawnIO (pawnio.eu) albo uruchom HWiNFO'
+    : gpu ? 'Karta działa, procesora nie widać' : 'Brak odczytu, próbuję dalej';
+  $('installDriver').hidden = !(canInstallDriver && !driverTry.running && !driverTry.note);
+}
+
+/** Runs the official installer of the PawnIO driver that came with the app; the click is the user's consent */
+async function installDriver() {
+  if (driverTry.running) return;
+  driverTry.running = true;
+  showSensors();
+  let result;
+  try { result = await api.installProcessorDriver(); } catch (error) { result = { ok: false, reason: 'failed', code: '?' }; }
+  driverTry.running = false;
+  driverTry.until = Date.now() + (result.ok && !result.restart ? 20000 : 60000);
+  driverTry.note = result.ok ? (result.restart ? 'Sterownik zainstalowany. Uruchom komputer ponownie' : 'Sterownik zainstalowany, czekam na odczyt')
+    : result.reason === 'rights' ? 'Do instalacji sterownika uruchom aplikację jako administrator'
+    : result.reason === 'missing' ? 'Procesor: zainstaluj sterownik PawnIO (pawnio.eu) albo uruchom HWiNFO'
+    : `Nie udało się zainstalować sterownika (kod ${result.code}): pobierz go ze strony pawnio.eu`;
+  showSensors();
 }
 
 function listenToControls() {
   $('connect').addEventListener('click', toggleConnection);
+  $('installDriver').addEventListener('click', installDriver);
   $('port').addEventListener('change', () => { $('connect').disabled = !$('port').value; });
   for (const id of ['brightness', 'sleepTimeout']) {
     $(id).addEventListener('input', ({ target }) => changeSettings({ [id]: Number(target.value) }));

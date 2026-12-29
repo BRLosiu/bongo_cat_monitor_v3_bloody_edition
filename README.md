@@ -57,6 +57,13 @@ Polski opis: [README.pl.md](README.pl.md)
 The installer is not signed, so Windows asks before running it. The app asks for administrator rights: without them
 Windows gives it neither the temperatures nor the keys pressed in other programs.
 
+**The processor's temperature** needs one of two things: the [PawnIO](https://pawnio.eu) driver, or
+[HWiNFO](https://www.hwinfo.com) running with its shared memory switched on. The app brings PawnIO's official
+installer: when the driver is what is missing, *More settings* says so and a click on **Install the driver** runs
+it. Nothing is installed without that click, and without it the cat shows everything else. The graphics card needs
+nothing extra. Since 1.40.0 the app no longer loads the old WinRing0 driver, which has a known security hole
+(CVE-2020-14979).
+
 The keys are listened to inside the app itself, with no helper program beside it. Should an antivirus still get in
 the way, the cat stops tapping and the app's window says so, with a button to check again.
 
@@ -73,10 +80,15 @@ npm install
 npm test
 ```
 
-To make the installer, two things that are not kept in this repository go into `bongo-cat-electron/build`:
+To make the installer, three things that are not kept in this repository go into `bongo-cat-electron/build`:
 
-- `build/LibreHardwareMonitor/` with `LibreHardwareMonitorLib.dll` and `HidSharp.dll` from a
-  [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) release;
+- `build/LibreHardwareMonitor/` with these files from the
+  [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) 0.9.6 release
+  (`LibreHardwareMonitor.zip`): `LibreHardwareMonitorLib.dll`, `HidSharp.dll`, `BlackSharp.Core.dll`,
+  `DiskInfoToolkit.dll`, `RAMSPDToolkit-NDD.dll`, `System.Buffers.dll`, `System.Memory.dll`,
+  `System.Numerics.Vectors.dll`, `System.Runtime.CompilerServices.Unsafe.dll`;
+- `build/PawnIO/PawnIO_setup.exe`, the official installer from <https://pawnio.eu>
+  ([releases](https://github.com/namazso/PawnIO.Setup/releases)); without it the app only says where to get the driver;
 - `build/cat-update/flasher/`, made by `flasher\build.cmd` with a Python that has `esptool` and `pyinstaller`.
 
 Then `npx electron-builder --win --x64`.

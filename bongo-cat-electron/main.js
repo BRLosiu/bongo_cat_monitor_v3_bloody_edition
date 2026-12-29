@@ -13,6 +13,7 @@ const SettingsManager = require('./src/settings');
 const ESP32SerialManager = require('./src/serial');
 const SystemMonitor = require('./src/system-monitor');
 const SensorReader = require('./src/sensor-reader');
+const ProcessorDriver = require('./src/processor-driver');
 const LegacyCat = require('./src/legacy-cat');
 const Store = require('electron-store');
 const { OutfitStore, PREFIX: OWN_OUTFIT } = require('./src/outfit-store');
@@ -62,6 +63,7 @@ let esp32SerialManager;
 let systemMonitor;
 let keyboardMonitor;
 let sensorReader = null;
+let processorDriver = null;
 let legacyCat;
 let outfitStore;
 let outfitSender;
@@ -308,6 +310,7 @@ function initializeModules() {
       const resources = app.isPackaged ? process.resourcesPath : path.join(__dirname, 'build');
       sensorReader = new SensorReader({ libraryDir: path.join(resources, 'LibreHardwareMonitor') });
       sensorReader.start();
+      processorDriver = new ProcessorDriver({ installer: path.join(resources, 'PawnIO', 'PawnIO_setup.exe') });
       catUpdater = new CatUpdater({ dir: path.join(resources, 'cat-update'), dataDir: app.getPath('userData') });
     }
     systemMonitor = new SystemMonitor(eventEmitter, sensorReader);
@@ -1289,8 +1292,20 @@ ipcMain.handle('set-autostart', async (event, enabled) => {
 
 // Whether the temperature sensors can be read
 ipcMain.handle('get-sensor-status', () => {
-  const { cpuTemperature, gpuTemperature } = sensorReader?.latest() || {};
-  return { cpu: typeof cpuTemperature === 'number', gpu: typeof gpuTemperature === 'number' };
+  const { cpuTemperature, gpuTemperature, processorDriverMissing } = sensorReader?.latest() || {};
+  const cpu = typeof cpuTemperature === 'number';
+  // The processor is read through the PawnIO driver (or through a running HWiNFO). The app brings the driver's
+  // official installer and offers it in the settings when the driver is what is missing
+  const needsDriver = !cpu && processorDriverMissing === true;
+  return { cpu, gpu: typeof gpuTemperature === 'number', needsDriver, canInstallDriver: needsDriver && processorDriver?.available() === true };
+});
+
+// The user clicked "Zainstaluj sterownik": the driver's own installer runs, then the sensors are read anew
+ipcMain.handle('install-processor-driver', async () => {
+  if (!processorDriver) return { ok: false, reason: 'missing' };
+  const result = await processorDriver.install();
+  if (result.ok) sensorReader?.restart();
+  return result;
 });
 
 // Cleanup on app quit

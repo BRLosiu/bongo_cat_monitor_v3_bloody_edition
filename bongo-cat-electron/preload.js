@@ -53,6 +53,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   applyEnhancedSettings: (settings) => ipcRenderer.invoke('apply-enhanced-settings', settings),
   
   getSensorStatus: () => ipcRenderer.invoke('get-sensor-status'),
+  installProcessorDriver: () => ipcRenderer.invoke('install-processor-driver'),
   
   
   

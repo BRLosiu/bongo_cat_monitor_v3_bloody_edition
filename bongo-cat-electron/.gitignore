@@ -9,6 +9,7 @@ dist/
 # Of build/ only what other people made is left out: the sensor library and the packed upload tool.
 # The installer script and the cat's program that the app brings are part of the project.
 build/LibreHardwareMonitor/
+build/PawnIO/
 build/cat-update/flasher/
 *.dmg
 *.exe

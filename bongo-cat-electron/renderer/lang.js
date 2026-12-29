@@ -187,6 +187,13 @@
     'Działają': 'Working',
     'Procesor działa, karty nie widać': 'The processor works, the card is not seen',
     'Karta działa, procesora nie widać': 'The card works, the processor is not seen',
+    'Procesor: zainstaluj sterownik PawnIO (pawnio.eu) albo uruchom HWiNFO': 'Processor: install the PawnIO driver (pawnio.eu) or run HWiNFO',
+    'Procesor: brakuje sterownika PawnIO': 'Processor: the PawnIO driver is missing',
+    'Zainstaluj sterownik': 'Install the driver',
+    'Instaluję sterownik…': 'Installing the driver…',
+    'Sterownik zainstalowany, czekam na odczyt': 'Driver installed, waiting for a reading',
+    'Sterownik zainstalowany. Uruchom komputer ponownie': 'Driver installed. Restart the computer',
+    'Do instalacji sterownika uruchom aplikację jako administrator': 'To install the driver, run the app as administrator',
     'Brak odczytu, próbuję dalej': 'No reading, still trying',
     'Ustawienia ekranu kota': "Settings of the cat's screen",
     'Przywróć domyślne': 'Restore defaults',
@@ -299,6 +306,7 @@
   // they are texts of their own (a name from the list above, or several of them with commas between)
   const PATTERNS = [
     ['Port {0}', 'Port {0}', '\\S+'],
+    ['Nie udało się zainstalować sterownika (kod {0}): pobierz go ze strony pawnio.eu', 'The driver could not be installed (code {0}): download it from pawnio.eu', '\\S+'],
     ['Łączę się przez {0}', 'Connecting through {0}', '\\S+'],
     ['{0} nie odpowiada.', '{0} does not answer.', '\\S+'],
     ['Sprawdź kabel i czy inny program nie używa tego portu.', 'Check the cable and whether another program is using this port.'],
