@@ -55,6 +55,9 @@ English: [README.md](README.md)
 Instalator nie jest podpisany, więc Windows zapyta, czy go uruchomić. Aplikacja prosi o uprawnienia administratora:
 bez nich Windows nie daje jej ani temperatur, ani klawiszy naciskanych w innych programach.
 
+Klawiszy słucha sama aplikacja, bez osobnego programu pomocniczego. Gdyby mimo to przeszkodził antywirus, kot
+przestaje stukać, a okno aplikacji mówi o tym i daje przycisk do ponownego sprawdzenia.
+
 Rozwijane i sprawdzane tylko na Windows 10 i 11. Ustawienia budowania dla macOS i Linuksa zostały z oryginalnego
 projektu i nie były próbowane z tą edycją.
 

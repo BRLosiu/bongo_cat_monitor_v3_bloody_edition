@@ -57,6 +57,9 @@ Polski opis: [README.pl.md](README.pl.md)
 The installer is not signed, so Windows asks before running it. The app asks for administrator rights: without them
 Windows gives it neither the temperatures nor the keys pressed in other programs.
 
+The keys are listened to inside the app itself, with no helper program beside it. Should an antivirus still get in
+the way, the cat stops tapping and the app's window says so, with a button to check again.
+
 Developed and tested on Windows 10 and 11 only. The build settings for macOS and Linux are still those of the
 original project and have not been tried with this edition.
 

@@ -1,5 +1,4 @@
-// Using node-global-key-listener for global keyboard monitoring
-const { GlobalKeyboardListener } = require('node-global-key-listener');
+// The keys of the whole system come from key-listener.js: the uiohook-napi library, inside the app itself
 
 // Longest wait before the system starts repeating a held key is about 1 second
 const KEY_REPEAT_WINDOW_MS = 1100;
@@ -17,7 +16,10 @@ const CORRECTION_KEYS = new Set(['BACKSPACE', 'DELETE']);
  * Tracks typing activity and calculates words per minute
  */
 class KeyboardMonitor {
-    constructor(eventEmitter) {
+    /** options.createListener replaces the real listening, for tests */
+    constructor(eventEmitter, options = {}) {
+        // The library is loaded only here: when its file is gone the app still starts and says what is wrong
+        this.createListener = options.createListener || (() => new (require('./key-listener').KeyListener)());
         this.eventEmitter = eventEmitter;
         this.keyboardListener = null;
         this.isMonitoring = false;
@@ -97,18 +99,21 @@ class KeyboardMonitor {
     
             
             try {
-                // Initialize the global keyboard listener
-                this.keyboardListener = new GlobalKeyboardListener();
-                
-                // Add event listener for key down and up events
+                this.keyboardListener = this.createListener();
                 this.keyboardListener.addListener((event) => {
                     this.handleKeyEvent(event);
                 });
-                
-
-                
             } catch (error) {
-                this.handlePermissionError(error);
+                // The library's file is gone (an antivirus) or the system refused: say so, instead of a cat that never taps
+                console.error('Keyboard listening could not start:', error.message);
+                this.keyboardListener = null;
+                this.emitPermissionStatus({
+                    state: 'error',
+                    reason: 'listener-failed',
+                    error: error.message,
+                    message: 'Listening to the keyboard could not start.'
+                });
+                return { success: false, reason: 'listener-failed' };
             }
 
             // Set up key event handlers

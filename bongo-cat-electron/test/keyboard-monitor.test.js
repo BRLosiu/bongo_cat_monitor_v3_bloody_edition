@@ -102,3 +102,21 @@ test('the number of pressed keys grows from the start of the app and survives a 
     play(monitor, press('B'));
     assert.equal(reported, 5);
 });
+
+test('listening that cannot start is told to the user instead of a cat that silently never taps', async () => {
+    const emitter = new EventEmitter(); const said = []; let fails = true;
+    emitter.on('keyboard-permission-required', (status) => said.push(status));
+    const monitor = new KeyboardMonitor(emitter, { createListener: () => { if (fails) throw new Error('Cannot find module uiohook-napi.node'); return { addListener() {}, kill() {} }; } });
+    assert.deepEqual(await monitor.startMonitoring(), { success: false, reason: 'listener-failed' });
+    assert.equal(monitor.isMonitoring, false);
+    assert.equal(said.at(-1).reason, 'listener-failed');
+    assert.notEqual(said.at(-1).state, 'ready', 'a failed start is not followed by "all is well"');
+    // "Check again" while it still fails keeps saying so; once it works the notice goes
+    assert.deepEqual(await monitor.retryMonitoring(), { success: false, reason: 'listener-failed' });
+    assert.equal(said.at(-1).reason, 'listener-failed');
+    fails = false;
+    assert.deepEqual(await monitor.retryMonitoring(), { success: true });
+    assert.equal(said.at(-1).state, 'ready');
+    assert.equal(monitor.isMonitoring, true);
+    await monitor.stopMonitoring();
+});

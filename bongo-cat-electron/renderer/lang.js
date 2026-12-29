@@ -284,6 +284,9 @@
     'Zezwól aplikacji na dostęp w Ustawieniach systemowych: Monitorowanie wejścia i Dostępność.': 'Allow the app access in System Settings: Input Monitoring and Accessibility.',
     'Nie widzę klawiatury, więc kot nie stuka.': 'I cannot see the keyboard, so the cat does not tap.',
     'Uruchom aplikację jako administrator.': 'Run the app as administrator.',
+    'Nie słyszę klawiatury, więc kot nie stuka: nie udało się uruchomić nasłuchu klawiszy.': 'I cannot hear the keyboard, so the cat does not tap: listening to the keys could not start.',
+    'Kliknij „Sprawdź ponownie”.': 'Click "Check again".',
+    'Jeśli to nie pomoże, zainstaluj aplikację ponownie: plik nasłuchu mógł usunąć antywirus, bo programy czytające klawisze bierze za szpiegów; ta aplikacja tylko liczy naciśnięcia.': 'If that does not help, install the app again: an antivirus may have removed the listening file, as it takes programs that read keys for spies; this app only counts key presses.',
 
     // ----- The menu by the clock and the app's own messages
     'Pokaż Bongo Cat': 'Show Bongo Cat',

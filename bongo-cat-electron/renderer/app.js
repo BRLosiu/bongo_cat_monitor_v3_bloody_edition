@@ -843,6 +843,10 @@ function listenToControls() {
 
 function showKeyboardAccess({ state, reason, platform: system, error }) {
   if (['ready', 'unknown', 'retrying'].includes(state)) return showNotice('');
+  if (reason === 'listener-failed') {
+    // The listening inside the app could not start: its file is gone or the system refused
+    return showNotice('Nie słyszę klawiatury, więc kot nie stuka: nie udało się uruchomić nasłuchu klawiszy. Kliknij „Sprawdź ponownie”. Jeśli to nie pomoże, zainstaluj aplikację ponownie: plik nasłuchu mógł usunąć antywirus, bo programy czytające klawisze bierze za szpiegów; ta aplikacja tylko liczy naciśnięcia.', true);
+  }
   if (state === 'helper-missing' || reason === 'helper-missing') {
     return showNotice('Brakuje programu pomocniczego do klawiatury. Zainstaluj aplikację ponownie.');
   }

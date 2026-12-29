@@ -1,6 +1,6 @@
 {
   "name": "bongo-cat-electron",
-  "version": "1.39.0",
+  "version": "1.39.1",
   "description": "Cross-platform Bongo Cat desktop application for Mac and other platforms",
   "main": "main.js",
   "scripts": {
@@ -11,8 +11,7 @@
     "build:mac": "electron-builder --mac",
     "build:win": "electron-builder --win",
     "build:linux": "electron-builder --linux",
-    "dist": "electron-builder --publish=never",
-    "postinstall": "node scripts/check-mac-helper.js"
+    "dist": "electron-builder --publish=never"
   },
   "keywords": [
     "bongo-cat",
@@ -31,16 +30,16 @@
     "adm-zip": "^0.5.16",
     "electron-store": "^8.1.0",
     "keypress": "^0.2.1",
-    "node-global-key-listener": "^0.3.0",
     "serialport": "^12.0.0",
     "sharp": "^0.34.3",
-    "systeminformation": "^5.21.22"
+    "systeminformation": "^5.21.22",
+    "uiohook-napi": "1.5.5"
   },
   "build": {
     "icon": "assets/icons/icon.png",
     "asar": true,
     "asarUnpack": [
-      "node_modules/node-global-key-listener/bin/**"
+      "node_modules/uiohook-napi/prebuilds/**"
     ],
     "appId": "com.bongocat.electron",
     "productName": "Bongo Cat",

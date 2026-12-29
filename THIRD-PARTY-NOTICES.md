@@ -27,8 +27,13 @@ installer that is built from it carries some of that work inside. Each piece kee
 - **The start-up part of the cat's program** (`cat-update/bootloader.bin`, `partitions.bin`, `otadata.bin`):
   built from the ESP32 Arduino core and ESP-IDF by Espressif, <https://github.com/espressif/arduino-esp32>,
   Apache License 2.0 (the Arduino core's own files: LGPL 2.1).
-- Node packages used by the app: **serialport**, **node-global-key-listener**, **systeminformation**,
-  **electron-store**, **adm-zip**, **keypress** (all MIT) and **sharp** (Apache-2.0).
+- **Listening to the keys**: **uiohook-napi** by Alexander Drozdov, <https://github.com/SnosMe/uiohook-napi>, MIT.
+  Its file `uiohook-napi.node` contains **libuiohook** by Alexander Barker, <https://github.com/kwhat/libuiohook>,
+  GNU Lesser General Public License v3 or later. The file lies on its own in the installed app
+  (`resources/app.asar.unpacked/node_modules/uiohook-napi/prebuilds/`), is loaded when the app starts and can be
+  replaced with one you build yourself from the source that the package carries.
+- Other Node packages used by the app: **serialport**, **systeminformation**, **electron-store**, **adm-zip**,
+  **keypress**, **node-gyp-build** (all MIT) and **sharp** (Apache-2.0).
 
 ## Inside the cat's program
 
