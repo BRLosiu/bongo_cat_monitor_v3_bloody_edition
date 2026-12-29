@@ -1,13 +1,22 @@
 const Store = require('electron-store');
+const { normalizeDisplaySettings } = require('./display-settings');
+const { normalizePet, normalizePetColor } = require('./pets');
+const { isExtraOutfit } = require('./extra-outfits');
+
+const DEFAULT_BRIGHTNESS = 100;
+const DEFAULT_AUTO_DIM_TIMEOUT = 5;
 
 /**
  * Settings Manager for Bongo Cat Electron App
  * Handles persistent storage of user preferences
  */
+// The furs the author of the cat's program drew; the app offers only these
+const AUTHORS_FURS = ['stock', 'siamese', 'cyber', 'demon'];
+
 class SettingsManager {
-    constructor() {
+    constructor(StoreClass = Store) {
         // Initialize electron-store with schema validation
-        this.store = new Store({
+        this.store = new StoreClass({
             name: 'bongo-cat-settings-v2',
             schema: {
                 updateInterval: {
@@ -15,10 +24,6 @@ class SettingsManager {
                     minimum: 100,
                     maximum: 10000,
                     default: 1000
-                },
-                autoConnect: {
-                    type: 'boolean',
-                    default: false
                 },
                 minimizeToTray: {
                     type: 'boolean',
@@ -31,6 +36,14 @@ class SettingsManager {
                 lastUsedPort: {
                     type: 'string',
                     default: ''
+                },
+                lastUsedDevice: {
+                    type: 'object',
+                    default: {}
+                },
+                display: {
+                    type: 'object',
+                    default: {}
                 },
                 appearance: {
                     type: 'object',
@@ -49,19 +62,13 @@ class SettingsManager {
                     type: 'number',
                     minimum: 0,
                     maximum: 100,
-                    default: 100
+                    default: DEFAULT_BRIGHTNESS
                 },
                 autoDimTimeout: {
                     type: 'number',
                     minimum: 0,
                     maximum: 240,
-                    default: 5
-                },
-                skinTier: {
-                    type: 'number',
-                    minimum: 1,
-                    maximum: 3,
-                    default: 1
+                    default: DEFAULT_AUTO_DIM_TIMEOUT
                 },
                 esp32Settings: {
                     type: 'object',
@@ -109,12 +116,11 @@ class SettingsManager {
     getDefaultSettings() {
         return {
             updateInterval: 1000,
-            autoConnect: false,
             minimizeToTray: true,
             startMinimized: false,
             lastUsedPort: '',
-            displayBrightness: 100,
-            autoDimTimeout: 5,
+            displayBrightness: DEFAULT_BRIGHTNESS,
+            autoDimTimeout: DEFAULT_AUTO_DIM_TIMEOUT,
             esp32Settings: {
                 baudRate: 921600,
                 timeout: 1000,
@@ -209,7 +215,12 @@ class SettingsManager {
      * Appearance settings (skin/element)
      */
     getAppearance() {
-        return this.get('appearance', { skin: 'stock', element: '', rememberOnStartup: true });
+        const saved = this.get('appearance', { skin: 'stock', element: '', rememberOnStartup: true });
+        // Earlier versions had other furs and outfits. A choice of one that is gone
+        // falls back to the plain cat, so that nothing points at a picture that is no longer there
+        const isGone = typeof saved.element !== 'string' || (saved.element.startsWith('extra:') && !isExtraOutfit(saved.element));
+        const element = isGone ? '' : saved.element;
+        return { ...saved, skin: AUTHORS_FURS.includes(saved.skin) ? saved.skin : 'stock', element, pet: normalizePet(saved.pet), petColor: normalizePetColor(saved.petColor) };
     }
 
     setAppearance(appearance) {
@@ -218,47 +229,47 @@ class SettingsManager {
         return this.set('appearance', {
             skin: updated.skin || 'stock',
             element: updated.element || '',
+            pet: normalizePet(updated.pet),
+            petColor: normalizePetColor(updated.petColor),
             rememberOnStartup: updated.rememberOnStartup !== false
         });
     }
 
     /**
-     * Skin tier access helpers
+     * Remember the connected device: { path, vendorId, productId, serialNumber }
      */
-    getSkinTier() {
-        const tier = this.get('skinTier', 1);
-        if (typeof tier !== 'number' || Number.isNaN(tier)) {
-            return 1;
-        }
-        if (tier < 1) return 1;
-        if (tier > 3) return 3;
-        return Math.floor(tier);
-    }
-
-    setSkinTier(tier) {
-        const normalized = Math.max(1, Math.min(3, Math.floor(Number(tier) || 1)));
-        return this.set('skinTier', normalized);
+    saveRememberedDevice(device) {
+        return this.set('lastUsedPort', device.path) && this.set('lastUsedDevice', device);
     }
 
     /**
-     * Save last used port for auto-connection
+     * Get the device to reconnect to. Older versions saved only its port name.
      */
-    saveLastUsedPort(port) {
-        return this.set('lastUsedPort', port);
+    getRememberedDevice() {
+        const path = this.get('lastUsedPort', '');
+        const device = this.get('lastUsedDevice', {});
+        return device.path === path ? device : { path };
     }
 
     /**
-     * Get last used port
+     * What the cat's screen shows and how. Settings never chosen by the user are left out.
      */
-    getLastUsedPort() {
-        return this.get('lastUsedPort', '');
+    getDisplaySettings() {
+        // Older versions kept these two on their own and wrote the defaults to the file
+        // by themselves, so a default there does not mean that the user chose it
+        const ifChosen = (value, defaultValue) => (value === defaultValue ? undefined : value);
+        return normalizeDisplaySettings({
+            brightness: ifChosen(this.get('displayBrightness'), DEFAULT_BRIGHTNESS),
+            autoDimTimeout: ifChosen(this.get('autoDimTimeout'), DEFAULT_AUTO_DIM_TIMEOUT),
+            ...this.get('display', {})
+        });
     }
 
     /**
-     * Check if auto-connect is enabled
+     * Save the given display settings and keep the others
      */
-    shouldAutoConnect() {
-        return this.get('autoConnect', false);
+    saveDisplaySettings(changes) {
+        return this.set('display', { ...this.get('display', {}), ...normalizeDisplaySettings(changes) });
     }
 
     /**

@@ -73,6 +73,34 @@ static const skin_definition_t kSkins[] = {
             &demon_rightpawdown,
             &demon_twopawsup
         }
+    },
+    {
+        "orange",
+        {
+            &orange_standardbody1,
+            &orange_bodyeartwitch,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            &orange_leftpawdown,
+            &orange_rightpawdown,
+            &orange_twopawsup
+        }
+    },
+    {
+        "dragon",
+        {
+            &dragon_standardbody1,
+            &dragon_bodyeartwitch,
+            &dragon_stock_face,
+            &dragon_happy_face,
+            &dragon_blink_face,
+            &dragon_sleepy_face,
+            &dragon_leftpawdown,
+            &dragon_rightpawdown,
+            &dragon_twopawsup
+        }
     }
 };
 
@@ -169,7 +197,25 @@ static const sprite_swap_entry_t kSpriteSwapTable[] = {
     { &demon_sleepy_face, false },
     { &demon_leftpawdown, false },
     { &demon_rightpawdown, false },
-    { &demon_twopawsup, false }
+    { &demon_twopawsup, false },
+
+    // Orange skin (already little-endian, no swap)
+    { &orange_standardbody1, false },
+    { &orange_bodyeartwitch, false },
+    { &orange_leftpawdown, false },
+    { &orange_rightpawdown, false },
+    { &orange_twopawsup, false },
+
+    // Dragon skin (already little-endian, no swap)
+    { &dragon_standardbody1, false },
+    { &dragon_bodyeartwitch, false },
+    { &dragon_stock_face, false },
+    { &dragon_happy_face, false },
+    { &dragon_blink_face, false },
+    { &dragon_sleepy_face, false },
+    { &dragon_leftpawdown, false },
+    { &dragon_rightpawdown, false },
+    { &dragon_twopawsup, false }
 };
 
 bool skins_sprite_requires_byte_swap(const lv_img_dsc_t* sprite) {

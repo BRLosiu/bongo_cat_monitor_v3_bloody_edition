@@ -16,6 +16,28 @@
 #include "v2_sprite_loader.h"  // V2 Dynamic Sprite System
 #include "elements_registry.h"
 #include "skins_registry.h"
+#include "bars_screen.h"
+#include "custom_outfit.h"
+#include "pets.h"
+#include "pets_data.h"
+
+// Told to the app, which offers only what this program can do.
+// 3 = bars screen and custom outfits
+// 4 = also the orange cat and the light screen
+// 5 = also the number of pressed keys instead of the uptime
+// 6 = also the dragon fur
+// 7 = paws drawn over the outfit
+// 8 = also pets (animals shown instead of the cat)
+// 9 = also colour versions of the little dragon
+// 10 = also a chosen number about typing beside the clock with the day's best speed, and cheering for a record
+// 11 = also the user's own colours of the wall and the desk
+// 12 = the dark theme in colours that stay apart on the cats' own screens
+// 13 = the sparks of fast typing are really drawn (they used to be wiped before each drawing), in the colour of the texts
+// 14 = the cat falls asleep with the app running, and is not left with a paw on the keys after fast typing;
+//      bars alone on the screen (no clock, no typing number) are redrawn when their numbers change
+// 15 = pets get the cat's own, larger sparks of fast typing (their smaller ones could not be seen on the screen)
+// 16 = the dark theme with a black wall, a deeper orange desk and a blue line around the bars (measured with a camera)
+#define FIRMWARE_LEVEL 16
 
 #ifndef CAT_SIZE
 #define CAT_SIZE 64   // Base sprite size
@@ -52,6 +74,10 @@ struct BongoCatSettings {
 #define EEPROM_SIZE 512  // ESP32 EEPROM size
 static const uint8_t SETTINGS_VERSION = 3;
 static const int SETTINGS_VERSION_ADDRESS = SETTINGS_ADDRESS + SETTINGS_SIZE;
+// Kept apart from the settings above, so that adding it does not reset them
+static const int SCREEN_STYLE_ADDRESS = SETTINGS_VERSION_ADDRESS + 1;
+static const uint8_t SCREEN_STYLE_CLASSIC = 1; // Only versions 1.4 and 1.5 of the app offered it
+static const uint8_t SCREEN_STYLE_LIGHT = 2;   // Anything else means dark
 
 // Global settings instance
 BongoCatSettings settings;
@@ -97,6 +123,7 @@ static lv_color_t buf[SCREEN_WIDTH * 100];  // 24,000 pixels (31% of 240x320 scr
 // Animation system with sprites
 sprite_manager_t sprite_manager;
 lv_obj_t * cat_canvas = NULL;
+static bool force_render = false; // Draw the cat again although its sprites are the same
 
 // Per-layer image-byte-swap (for assets exported with opposite endianness)
 static bool g_layerSwap[NUM_LAYERS] = { false };
@@ -226,6 +253,35 @@ lv_obj_t * time_label = NULL;
 
 // Stats data
 int wpm_speed = 0;
+// What stands beside the clock on the bars screen: its name and the number as the app wants it shown
+// (empty: the typing speed, which changes with every key and comes on its own), and the best speed of the day
+char typing_label[6] = "WPM";
+char typing_value[8] = "";
+int typing_top = -1; // -1: none, the speed stands alone as it always did
+
+// Cheering for a beaten record: for a moment the cat (or the pet) is happy, throws both paws up with sparks and hops
+const uint32_t CHEER_MS = 2400;
+const uint32_t CHEER_STEP_MS = 150;
+uint32_t cheer_started = 0;
+bool cheer_on = false;
+static bool cheerActive() {
+    if (cheer_on && millis() - cheer_started >= CHEER_MS) cheer_on = false;
+    return cheer_on;
+}
+static int cheerStep() { return (millis() - cheer_started) / CHEER_STEP_MS; }
+// Up for two steps, down for two, four hops in all; in dots of the cat's picture (negative is up)
+static int cheerLift() { return cheerActive() && cheerStep() % 4 < 2 ? -2 : 0; }
+
+// What was drawn last, for RENDERED?: the way to check from the computer what the screen shows
+static const lv_img_dsc_t* rendered_face = NULL;
+static const lv_img_dsc_t* rendered_paws = NULL;
+static const lv_img_dsc_t* rendered_effect = NULL;
+
+static bool isSpark(const lv_img_dsc_t* sprite) {
+    return sprite && (sprite == v2_get_sprite(SPRITE_LEFT_CLICK_EFFECT) || sprite == v2_get_sprite(SPRITE_RIGHT_CLICK_EFFECT));
+}
+// The colour the sparks are drawn in, or bars::NO_COLOR for their own (on the author's classic screen)
+static uint32_t sparkColor() { return barsScreenVisible() ? barsScreenTextColor() : bars::NO_COLOR; }
 String current_time_str = "00:00";
 bool time_initialized = false;  // Track if we've received time from Electron
 
@@ -418,7 +474,8 @@ enum StatType {
     STAT_GPU_TEMP = 5,
     STAT_STORAGE = 6,
     STAT_NETWORK = 7,
-    STAT_UPTIME = 8
+    STAT_UPTIME = 8, // Only the classic screen shows it
+    STAT_KEYS = 9
 };
 
 // Individual stat information
@@ -597,6 +654,10 @@ bool addDynamicStat(String statName, int index) {
         dynamicStatsArray[index].type = STAT_UPTIME;
         dynamicStatsArray[index].label = "UP";
         dynamicStatsArray[index].unit = "h";
+    } else if (statName == "keys") {
+        dynamicStatsArray[index].type = STAT_KEYS;
+        dynamicStatsArray[index].label = "KEYS";
+        dynamicStatsArray[index].unit = "";
     } else {
         // Unknown stat type - skip
         dynamicStatsArray[index].type = STAT_NONE;
@@ -756,6 +817,7 @@ void createDynamicDisplayObjects() {
             
             // Set initial text
             updateDynamicStatDisplay(i);
+            if (barsScreenVisible()) lv_obj_add_flag(dynamicStatsArray[i].label_obj, LV_OBJ_FLAG_HIDDEN);
         }
     }
     
@@ -828,6 +890,7 @@ lv_color_t getDynamicStatColor(StatType type) {
         case STAT_NETWORK:
             return lv_color_hex(0x00CC99); // Teal
         case STAT_UPTIME:
+        case STAT_KEYS:
             return lv_color_hex(0x666666); // Gray
         default:
             return lv_color_black();
@@ -1093,7 +1156,7 @@ void updateDisplayVisibility() {
     // CPU/RAM now handled by dynamic stats system
     
     if (wpm_label) {
-        if (settings.show_wpm) {
+        if (settings.show_wpm && !barsScreenVisible()) {
             lv_obj_clear_flag(wpm_label, LV_OBJ_FLAG_HIDDEN);
         } else {
             lv_obj_add_flag(wpm_label, LV_OBJ_FLAG_HIDDEN);
@@ -1102,13 +1165,56 @@ void updateDisplayVisibility() {
     }
     
     if (time_label) {
-        if (settings.show_time) {
+        if (settings.show_time && !barsScreenVisible()) {
             lv_obj_clear_flag(time_label, LV_OBJ_FLAG_HIDDEN);
         } else {
             lv_obj_add_flag(time_label, LV_OBJ_FLAG_HIDDEN);
         }
 
     }
+}
+
+// Switch between the bars and the classic screen
+void setScreenStyle(bool bars) {
+    barsScreenShow(bars);
+    for (int i = 0; i < MAX_DYNAMIC_STATS; i++) {
+        lv_obj_t* label = dynamicStatsArray[i].label_obj;
+        if (!label) continue;
+        if (bars) lv_obj_add_flag(label, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_clear_flag(label, LV_OBJ_FLAG_HIDDEN);
+    }
+    updateDisplayVisibility();
+    // The bars leave more room above the cat
+    lv_obj_align(cat_canvas, LV_ALIGN_CENTER, 12, bars ? 62 : 50);
+    petPlace(bars);
+    force_render = true;
+    refreshBars();
+}
+
+// Hand the current values over to the bars screen
+void refreshBars() {
+    BarsData data;
+    parseTimeComponents(current_time_str, data.hour, data.minute);
+    data.showTime = settings.show_time;
+    data.hours24 = settings.time_format_24h;
+    data.showWpm = settings.show_wpm;
+    data.wpm = wpm_speed;
+    strlcpy(data.typingLabel, typing_label, sizeof(data.typingLabel));
+    strlcpy(data.typingValue, typing_value, sizeof(data.typingValue));
+    data.top = typing_top;
+    for (int i = 0; i < activeDynamicStatsCount; i++) {
+        const int value = max(0L, dynamicStatsArray[i].value.toInt());
+        switch (dynamicStatsArray[i].type) {
+            case STAT_CPU: data.cpu = value; break;
+            case STAT_CPU_TEMP: data.cpuTemp = value; break;
+            case STAT_MEMORY: data.ram = value; break;
+            case STAT_GPU: data.gpu = value; break;
+            case STAT_GPU_TEMP: data.gpuTemp = value; break;
+            case STAT_KEYS: data.keys = value; break;
+            default: break;
+        }
+    }
+    barsScreenUpdate(data);
 }
 
 // Safe serial command reading to prevent buffer overflow
@@ -1147,8 +1253,10 @@ void handleSerialCommands() {
         
         command.trim();
         
-        // DEBUG: Log all received commands
-        Serial.println("🔧 DEBUG: Received command: '" + command + "'");
+        // DEBUG: Log all received commands, except for the long rows of a custom outfit
+        if (!command.startsWith("OUTFIT:")) {
+            Serial.println("🔧 DEBUG: Received command: '" + command + "'");
+        }
         
         uint32_t current_time = millis();
         last_command_time = current_time;  // Update command timestamp
@@ -1275,6 +1383,55 @@ void handleSerialCommands() {
         } else if (command == "PING") {
             Serial.println("PONG");
             
+        } else if (command == "FIRMWARE?") {
+            Serial.println("FIRMWARE:" + String(FIRMWARE_LEVEL));
+            
+        } else if (command.startsWith("SCREEN:")) {
+            const bool bars = command != "SCREEN:CLASSIC";
+            const bool light = command == "SCREEN:LIGHT";
+            if (bars != barsScreenVisible() || light != barsScreenIsLight()) {
+                barsScreenSetLight(light);
+                setScreenStyle(bars);
+            }
+            markActivity();
+            
+        } else if (command.startsWith("ROOM:")) {
+            // The user's own colours: ROOM:<wall>:<desk>, each six hex digits, or "-" for what the theme has
+            const String rest = command.substring(5);
+            const int colon = rest.indexOf(':');
+            auto colour = [](String text, uint32_t& value) {
+                text.trim();
+                if (text == "-") { value = bars::NO_COLOR; return true; }
+                if (text.length() != 6) return false;
+                for (unsigned int i = 0; i < text.length(); i++) if (!isHexadecimalDigit(text[i])) return false;
+                value = strtoul(text.c_str(), nullptr, 16);
+                return true;
+            };
+            uint32_t wall = bars::NO_COLOR, desk = bars::NO_COLOR;
+            if (colon > 0 && colour(rest.substring(0, colon), wall) && colour(rest.substring(colon + 1), desk)) {
+                barsScreenSetRoom(wall, desk);
+                force_render = true; // The cat's own picture has the room behind it painted in
+                Serial.println("ROOM_OK");
+            } else {
+                Serial.println("❌ Invalid ROOM payload: " + rest);
+            }
+
+        } else if (command == "OUTFIT_BEGIN") {
+            // The picture is about to change, so the cat must not wear it meanwhile
+            if (sprite_manager.current_sprites[LAYER_ATTIRE] == customOutfitGet()) {
+                sprite_manager.current_sprites[LAYER_ATTIRE] = NULL;
+            }
+            customOutfitBegin();
+            
+        } else if (command.startsWith("OUTFIT:")) {
+            // Every row is confirmed, so that the app does not send faster than this loop reads
+            const int row = command.substring(7).toInt();
+            Serial.println((customOutfitRow(command.substring(7)) ? "OUTFIT_ROW:" : "OUTFIT_BAD_ROW:") + String(row));
+            
+        } else if (command.startsWith("OUTFIT_END:")) {
+            Serial.println(customOutfitEnd(command.substring(11)) ? "OUTFIT_OK" : "OUTFIT_FAILED");
+            markActivity();
+            
         } else if (command.startsWith("PAW_FRAME:")) {
             // KEYPRESS-DRIVEN ANIMATION: Direct paw frame control (MANUAL OVERRIDE)
             String frame_str = command.substring(10);
@@ -1331,6 +1488,9 @@ void handleSerialCommands() {
         } else if (command == "PAW_IDLE") {
             // KEYPRESS-DRIVEN ANIMATION: Return to idle state
             sprite_manager_set_state(&sprite_manager, ANIM_STATE_IDLE_STAGE1, current_time);
+            // A resting cat falls asleep when its time comes. Without this it did so only when the app was silent
+            // for 5 s, and the app sends readings every second: with the app running the cat never slept
+            sprite_manager.idle_progression_enabled = true;
             Serial.println("🎬 Animation reset to idle");
             
         } else if (command == "KEYPRESS_EFFECTS_ON") {
@@ -1341,9 +1501,13 @@ void handleSerialCommands() {
             markActivity();
             
         } else if (command == "KEYPRESS_EFFECTS_OFF") {
-            // KEYPRESS-DRIVEN ANIMATION: Disable effects for keypress system
-            sprite_manager_set_state(&sprite_manager, ANIM_STATE_TYPING_NORMAL, current_time);
-            sprite_manager.paw_animation_active = false; // Keep manual control
+            // KEYPRESS-DRIVEN ANIMATION: Disable effects for keypress system.
+            // The app says this a few seconds after the typing ended, when the cat already rests: putting it back
+            // into a typing state then left it with one paw on the keys for good, and it never fell asleep
+            if (sprite_manager.current_state > ANIM_STATE_IDLE_STAGE4) {
+                sprite_manager_set_state(&sprite_manager, ANIM_STATE_TYPING_NORMAL, current_time);
+                sprite_manager.paw_animation_active = false; // Keep manual control
+            }
             Serial.println("✨ Keypress effects disabled (TYPING_NORMAL state)");
             markActivity();
             
@@ -1358,8 +1522,10 @@ void handleSerialCommands() {
         } else if (command == "KEYPRESS_HAPPY_OFF") {
             // KEYPRESS-DRIVEN ANIMATION: Disable happy face + effects for keypress system
             sprite_manager.is_streak_mode = false;
-            sprite_manager_set_state(&sprite_manager, ANIM_STATE_TYPING_NORMAL, current_time);
-            sprite_manager.paw_animation_active = false; // Keep manual control
+            if (sprite_manager.current_state > ANIM_STATE_IDLE_STAGE4) { // A resting cat stays as it is, see above
+                sprite_manager_set_state(&sprite_manager, ANIM_STATE_TYPING_NORMAL, current_time);
+                sprite_manager.paw_animation_active = false; // Keep manual control
+            }
             Serial.println("😊 Keypress happy face + effects disabled");
             markActivity();
             
@@ -1406,6 +1572,64 @@ void handleSerialCommands() {
                 Serial.println("❌ Unknown skin: " + value);
             }
             markActivity();
+        } else if (command.startsWith("TYPING:")) {
+            // What stands beside the clock: TYPING:<name>:<number as shown>:<best speed of the day>
+            const String rest = command.substring(7);
+            const int first = rest.indexOf(':');
+            const int second = rest.indexOf(':', first + 1);
+            String label = first > 0 ? rest.substring(0, first) : String("");
+            String value = second > first ? rest.substring(first + 1, second) : String("");
+            String top = second > first ? rest.substring(second + 1) : String("");
+            label.trim();
+            value.trim();
+            top.trim();
+            if (label.length() > 0 && label.length() < sizeof(typing_label) && value.length() > 0 && value.length() < sizeof(typing_value)) {
+                strlcpy(typing_label, label.c_str(), sizeof(typing_label));
+                // The speed itself comes with every WPM: line, so here it is only named
+                strlcpy(typing_value, label == "WPM" ? "" : value.c_str(), sizeof(typing_value));
+                typing_top = top.length() > 0 && isDigit(top[0]) ? top.toInt() : -1;
+                Serial.println("TYPING_OK");
+            } else {
+                Serial.println("❌ Invalid TYPING payload: " + rest);
+            }
+        } else if (command == "RENDERED?") {
+            // What the last drawing showed: RENDERED:face=<stock|happy|blink|sleepy>,paws=<up|left|right|none>,effect=<none|left_spark|right_spark|sleepy>
+            const char* face = rendered_face == v2_get_sprite(SPRITE_HAPPY_FACE) ? "happy" : rendered_face == v2_get_sprite(SPRITE_BLINK_FACE) ? "blink"
+                             : rendered_face == v2_get_sprite(SPRITE_SLEEPY_FACE) ? "sleepy" : "stock";
+            const char* paws = !rendered_paws ? "none" : rendered_paws == v2_get_sprite(SPRITE_LEFTPAWDOWN) ? "left"
+                             : rendered_paws == v2_get_sprite(SPRITE_RIGHTPAWDOWN) ? "right" : "up";
+            const char* effect = !rendered_effect ? "none" : rendered_effect == v2_get_sprite(SPRITE_LEFT_CLICK_EFFECT) ? "left_spark"
+                               : rendered_effect == v2_get_sprite(SPRITE_RIGHT_CLICK_EFFECT) ? "right_spark" : "sleepy";
+            Serial.println(String("RENDERED:face=") + face + ",paws=" + paws + ",effect=" + effect);
+        } else if (command == "CHEER") {
+            // The day's best typing speed was beaten
+            cheer_started = millis();
+            cheer_on = true;
+            force_render = true;
+            Serial.println("CHEER_OK");
+            markActivity();
+        } else if (command.startsWith("PET_COLOR:")) {
+            // A colour version of the little dragon; PET_COLOR:OFF gives it its own green again
+            String value = command.substring(10);
+            value.trim();
+            if (petSetColor(value.c_str())) {
+                force_render = true;
+                Serial.println(String("PET_COLOR_OK:") + petColorName());
+            } else {
+                Serial.println("❌ Unknown pet colour: " + value);
+            }
+            markActivity();
+        } else if (command.startsWith("PET:")) {
+            // A pet instead of the cat; PET:OFF brings the cat back with the fur and outfit it had
+            String value = command.substring(4);
+            value.trim();
+            if (petSelect(value.c_str())) {
+                force_render = true;
+                Serial.println(String("PET_OK:") + petName());
+            } else {
+                Serial.println("❌ Unknown pet: " + value);
+            }
+            markActivity();
         } else if (command.startsWith("ELEMENT:")) {
             // Elements (attire) control
             String value = command.substring(8);
@@ -1414,7 +1638,7 @@ void handleSerialCommands() {
                 sprite_manager.current_sprites[LAYER_ATTIRE] = NULL;
                 Serial.println("🧢 Element OFF");
             } else {
-                const lv_img_dsc_t* elt = elements_get(value.c_str());
+                const lv_img_dsc_t* elt = value.equalsIgnoreCase("custom") ? customOutfitGet() : elements_get(value.c_str());
                 if (elt != nullptr) {
                     sprite_manager.current_sprites[LAYER_ATTIRE] = elt;
                     Serial.println("🧢 Element set: " + value);
@@ -1564,6 +1788,7 @@ void handleSerialCommands() {
             }
             
         } else if (command == "SAVE_SETTINGS") {
+            EEPROM.write(SCREEN_STYLE_ADDRESS, !barsScreenVisible() ? SCREEN_STYLE_CLASSIC : barsScreenIsLight() ? SCREEN_STYLE_LIGHT : 0);
             saveSettings();
             markActivity();
             
@@ -1745,9 +1970,14 @@ void sprite_manager_update(sprite_manager_t* manager, uint32_t current_time) {
             manager->current_sprites[LAYER_PAWS] = NULL;  // Hidden paws for stages 2-4
         }
         
-        // Only clear effects if NOT in IDLE_STAGE4 (which needs sleepy effects)
-        if (manager->current_state != ANIM_STATE_IDLE_STAGE4) {
-            manager->current_sprites[LAYER_EFFECTS] = NULL;  // Clear typing effects
+        // The sparks of fast typing are put up and taken down by the paw commands themselves (PAW_FRAME), with
+        // the paws under the app's control. Clearing them here in the typing states too wiped every spark in the
+        // same pass of the loop in which it was set, before it was ever drawn. So: while the cat is idle and
+        // awake there are none; while it types they stay until the paw goes up, or a second at most should the
+        // app fall silent with a paw down. (IDLE_STAGE4 has the sleepy "z" in this layer.)
+        const bool typing = manager->current_state > ANIM_STATE_IDLE_STAGE4;
+        if (!typing ? manager->current_state != ANIM_STATE_IDLE_STAGE4 : current_time - manager->paw_timer > 1000) {
+            manager->current_sprites[LAYER_EFFECTS] = NULL;
         }
     }
     
@@ -1781,8 +2011,10 @@ void sprite_manager_update(sprite_manager_t* manager, uint32_t current_time) {
         if (manager->current_state == ANIM_STATE_IDLE_STAGE3 || 
             manager->current_state == ANIM_STATE_IDLE_STAGE4) {
             manager->current_sprites[LAYER_FACE] = v2_get_sprite(SPRITE_SLEEPY_FACE);
-        } else if (manager->is_streak_mode && manager->paw_animation_active) {
-            manager->current_sprites[LAYER_FACE] = v2_get_sprite(SPRITE_HAPPY_FACE);  // Happy face during any typing streak
+        } else if (manager->is_streak_mode && manager->current_state > ANIM_STATE_IDLE_STAGE4) {
+            // Happy for as long as the streak of typing lasts, also with the paws under the app's control:
+            // asking for the cat's own paw animation here took the smile away at the first blink
+            manager->current_sprites[LAYER_FACE] = v2_get_sprite(SPRITE_HAPPY_FACE);
         } else {
             manager->current_sprites[LAYER_FACE] = v2_get_sprite(SPRITE_STOCK_FACE);  // Default face
         }
@@ -1921,23 +2153,91 @@ void sprite_manager_set_state(sprite_manager_t* manager, animation_state_t new_s
     }
 }
 
+// Tells the pet which of its parts go with what the cat would show now.
+// The cat's sprites say it: the same animation drives both.
+static void renderPet(const sprite_manager_t* manager) {
+    const lv_img_dsc_t* face = manager->current_sprites[LAYER_FACE];
+    const lv_img_dsc_t* paws = manager->current_sprites[LAYER_PAWS];
+    const lv_img_dsc_t* effect = manager->current_sprites[LAYER_EFFECTS];
+    int petFace = PET_PART_NONE, petPaws = PET_PART_NONE, petEffect = PET_PART_NONE;
+    if (face) {
+        petFace = face == v2_get_sprite(SPRITE_BLINK_FACE) ? PET_FACE_BLINK
+                : face == v2_get_sprite(SPRITE_SLEEPY_FACE) ? PET_FACE_SLEEPY
+                : face == v2_get_sprite(SPRITE_HAPPY_FACE) ? PET_FACE_HAPPY
+                : PET_FACE_STOCK;
+    }
+    if (paws) {
+        petPaws = paws == v2_get_sprite(SPRITE_LEFTPAWDOWN) ? PET_PAWS_LEFT_DOWN
+                : paws == v2_get_sprite(SPRITE_RIGHTPAWDOWN) ? PET_PAWS_RIGHT_DOWN
+                : PET_PAWS_UP;
+    }
+    if (effect) {
+        petEffect = effect == v2_get_sprite(SPRITE_SLEEPY1) ? PET_EFFECT_SLEEPY1
+                  : effect == v2_get_sprite(SPRITE_SLEEPY2) ? PET_EFFECT_SLEEPY2
+                  : effect == v2_get_sprite(SPRITE_SLEEPY3) ? PET_EFFECT_SLEEPY3
+                  : PET_PART_NONE; // The sparks are the cat's own, drawn under the pet: see sprite_render_layers
+    }
+    if (cheerActive()) {
+        petFace = PET_FACE_HAPPY;
+        petPaws = PET_PAWS_UP;
+        petEffect = PET_PART_NONE;
+    }
+    // The pet's picture has finer dots than the cat's: the same height of hop is 4 px a cat's dot
+    petLift(cheerLift() * 4);
+    petRender(petFace, petPaws, petEffect);
+}
+
 void sprite_render_layers(sprite_manager_t* manager, lv_obj_t* canvas, uint32_t current_time) {
     // Clear canvas with minimal operations
-    lv_canvas_fill_bg(canvas, lv_color_white(), LV_OPA_TRANSP);
+    if (barsScreenVisible()) {
+        barsPaintRoom((lv_color_t*)lv_canvas_get_img(canvas)->data, CAT_SIZE);
+    } else {
+        lv_canvas_fill_bg(canvas, lv_color_white(), LV_OPA_TRANSP);
+    }
     
     // Render layers in order (back to front) with optimized drawing
     lv_draw_img_dsc_t img_dsc;
     lv_draw_img_dsc_init(&img_dsc);  // Initialize once outside loop
     
-    for (int layer = 0; layer < NUM_LAYERS; layer++) {
+    // The paws go over the outfit: they are the nearest thing to the viewer, so a helmet,
+    // a scarf or a pair of glasses must not cut into a paw that is up
+    static const int DRAW_ORDER[NUM_LAYERS] = { LAYER_BODY, LAYER_FACE, LAYER_TABLE, LAYER_ATTIRE, LAYER_PAWS, LAYER_EFFECTS };
+    // A pet has a picture of its own, laid over this one: here only the keyboard is left
+    const bool pet = petActive();
+    // Cheering for a record: happy, both paws up with sparks on alternating sides, hopping. The keyboard stays put
+    const bool cheering = cheerActive();
+    const int lift = cheerLift();
+    for (int step = 0; step < NUM_LAYERS; step++) {
+        const int layer = DRAW_ORDER[step];
         const lv_img_dsc_t* sprite = manager->current_sprites[layer];
+        if (cheering) {
+            if (layer == LAYER_FACE) sprite = v2_get_sprite(SPRITE_HAPPY_FACE);
+            else if (layer == LAYER_PAWS) sprite = v2_get_sprite(SPRITE_TWOPAWSUP);
+            else if (layer == LAYER_EFFECTS) sprite = v2_get_sprite(cheerStep() % 2 ? SPRITE_RIGHT_CLICK_EFFECT : SPRITE_LEFT_CLICK_EFFECT);
+        }
+        // Noted for RENDERED?, also for a pet: it is drawn from the same three, with its own pictures
+        if (layer == LAYER_FACE) rendered_face = sprite;
+        else if (layer == LAYER_PAWS) rendered_paws = sprite;
+        else if (layer == LAYER_EFFECTS) rendered_effect = sprite;
+        // Of the cat's picture a pet keeps the keyboard and the sparks of fast typing. The pets' own sparks were
+        // the same ones at three quarters of the size and lay on the keys only: filmed on a real screen they could
+        // not be seen on the light theme and hardly on the dark one, while the cat's show where they pass the keys
+        if (pet && layer != LAYER_TABLE && !(layer == LAYER_EFFECTS && isSpark(sprite))) continue;
         if (sprite) {
             // Draw sprite at origin (0,0) - canvas will be zoomed to 4x size
             // Using single draw call per sprite to minimize operations
             const lv_img_dsc_t* toDraw = maybeSwapSpriteForLayer(layer, sprite);
-            lv_canvas_draw_img(canvas, 0, 0, toDraw, &img_dsc);
+            // The sparks are drawn in the colour of the texts, the one sure to show on the wall and the desk of the
+            // theme: their own pink turns into the colour of the keys on the screens these cats have
+            lv_draw_img_dsc_t dsc = img_dsc;
+            if (isSpark(sprite) && sparkColor() != bars::NO_COLOR) {
+                dsc.recolor = lv_color_hex(sparkColor());
+                dsc.recolor_opa = LV_OPA_COVER;
+            }
+            lv_canvas_draw_img(canvas, 0, layer == LAYER_TABLE ? 0 : lift, toDraw, &dsc);
         }
     }
+    if (pet) renderPet(manager);
 }
 
 // (test helper removed)
@@ -2016,7 +2316,11 @@ void setup() {
     createBongoCat();
     
     // Apply loaded settings to display visibility now that UI is created
-    updateDisplayVisibility();
+    barsScreenCreate(screen);
+    const uint8_t style = EEPROM.read(SCREEN_STYLE_ADDRESS);
+    barsScreenSetLight(style == SCREEN_STYLE_LIGHT);
+    setScreenStyle(style != SCREEN_STYLE_CLASSIC);
+    sprite_render_layers(&sprite_manager, cat_canvas, millis());
     
     Serial.println("✅ Bongo Cat Ready!");
 }
@@ -2040,6 +2344,9 @@ void createBongoCat() {
     
     // Position cat: original alignment method + 3 cat pixels right + a bit lower
     lv_obj_align(cat_canvas, LV_ALIGN_CENTER, 12, 50);  // 12px right (3 cat pixels), 50px lower
+
+    // The picture for pets lies right over the cat's, under everything created later
+    petCreate(screen);
     
     // Create WPM label (top left) with pixelated font  
     wpm_label = lv_label_create(screen);
@@ -2082,22 +2389,34 @@ void loop() {
     if (current_time - last_animation_update >= 25) {  // 40 FPS max (more responsive)
         sprite_manager_update(&sprite_manager, current_time);
         
-        // Only render if sprites actually changed to reduce canvas operations
-        static uint32_t last_sprite_hash = 0;
-        uint32_t current_sprite_hash = 0;
-        
-        // Calculate simple hash of current sprites to detect changes (optimized)
+        // Only render when a picture of some layer changed, to reduce canvas operations. Every layer is compared
+        // with what was drawn last: the sum of the pictures' addresses, used before, stays the same for some pairs
+        // of changes (a paw going up while a blink ends), and the cat then kept a paw on the keys with closed eyes
+        // until its next blink
+        static const lv_img_dsc_t* drawn_sprites[NUM_LAYERS] = {};
+        static int drawn_cheer = -1;
+        // While cheering the picture changes with every step, and once more when the cheering is over
+        const int cheer = cheerActive() ? cheerStep() : -1;
+        bool changed = cheer != drawn_cheer;
         for (int i = 0; i < NUM_LAYERS; i++) {
-            current_sprite_hash += (uint32_t)sprite_manager.current_sprites[i];
+            if (sprite_manager.current_sprites[i] != drawn_sprites[i]) changed = true;
         }
-        
-        // Only re-render if sprites changed, we're forcing a refresh, or it's been too long
-        if (current_sprite_hash != last_sprite_hash || (current_time - last_animation_update) > 200) {
+
+        if (force_render || changed) {
             sprite_render_layers(&sprite_manager, cat_canvas, current_time);
-            last_sprite_hash = current_sprite_hash;
+            for (int i = 0; i < NUM_LAYERS; i++) drawn_sprites[i] = sprite_manager.current_sprites[i];
+            drawn_cheer = cheer;
+            force_render = false;
         }
         
         last_animation_update = current_time;
+    }
+    
+    // Typing speed changes with every key, so the bars are refreshed more often than the clock
+    static uint32_t last_bars_update = 0;
+    if (current_time - last_bars_update >= 100) {
+        refreshBars();
+        last_bars_update = current_time;
     }
     
     // Update time display every second

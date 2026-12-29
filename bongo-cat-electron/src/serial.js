@@ -6,16 +6,14 @@ const { ReadlineParser } = require('@serialport/parser-readline');
  * Handles connection, data transmission, and protocol implementation
  */
 class ESP32SerialManager {
-    constructor(eventEmitter) {
+    constructor(eventEmitter, PortClass = SerialPort) {
         this.eventEmitter = eventEmitter;
+        this.PortClass = PortClass;
         this.port = null;
         this.parser = null;
         this.isConnected = false;
         this.currentPortPath = null;
         this.currentBaudRate = null;
-        this.reconnectAttempts = 0;
-        this.maxReconnectAttempts = 3;
-        this.reconnectTimer = null;
         
         // DUAL-QUEUE SYSTEM: Fix command flooding and animation freezes
         this.highPriorityQueue = [];    // Animations, WPM - 20ms intervals
@@ -30,10 +28,6 @@ class ESP32SerialManager {
         this.commandCount = 0;
         this.lastRateCheck = Date.now();
         
-        // Animation state tracking
-        this.streakModeActive = false;
-        this.idleModeActive = false;
-        
         console.log('ESP32 Serial Manager initialized');
     }
 
@@ -42,7 +36,7 @@ class ESP32SerialManager {
      */
     async getAvailablePorts() {
         try {
-            const ports = await SerialPort.list();
+            const ports = await this.PortClass.list();
             
             // Filter for likely ESP32 ports
             const esp32Ports = ports.filter(port => {
@@ -55,6 +49,7 @@ class ESP32SerialManager {
                        manufacturer.includes('ftdi') ||
                        productId.includes('2303') ||
                        vendorId.includes('10c4') ||
+                       vendorId.includes('1a86') || // CH340, common on ESP32 boards
                        vendorId.includes('0403');
             });
             
@@ -64,6 +59,7 @@ class ESP32SerialManager {
                 manufacturer: port.manufacturer || 'Unknown',
                 productId: port.productId || '',
                 vendorId: port.vendorId || '',
+                serialNumber: port.serialNumber || '',
                 isESP32Likely: esp32Ports.includes(port)
             }));
         } catch (error) {
@@ -73,9 +69,10 @@ class ESP32SerialManager {
     }
 
     /**
-     * Connect to ESP32 device
+     * Connect to ESP32 device. With requireResponse a device that never answers is
+     * let go with a NO_RESPONSE error, otherwise it is used anyway.
      */
-    async connectToDevice(portPath, options = {}) {
+    async connectToDevice(portPath, { requireResponse = false, ...options } = {}) {
         try {
             if (this.isConnected) {
                 await this.disconnect();
@@ -92,7 +89,7 @@ class ESP32SerialManager {
             console.log(`Connecting to ESP32 on ${portPath} with config:`, config);
 
             // Create serial port connection
-            this.port = new SerialPort({
+            this.port = new this.PortClass({
                 path: portPath,
                 ...config
             });
@@ -119,7 +116,6 @@ class ESP32SerialManager {
             this.currentPortPath = portPath;
             this.isConnected = true;
             this.currentBaudRate = config.baudRate;
-            this.reconnectAttempts = 0;
 
             // Wait for ESP32 to restart (critical for proper communication)
             console.log('Waiting 2 seconds for ESP32 restart...');
@@ -132,40 +128,84 @@ class ESP32SerialManager {
             await this.sendInitialSync();
 
             // Probe responsiveness and auto-fallback baud if needed
-            const responsive = await this.probeDeviceResponsive(1500);
+            let responsive = await this.probeDeviceResponsive(1500);
+            this.assertStillConnected();
             if (!responsive) {
                 const altBaud = (config.baudRate === 921600) ? 115200 : 921600;
                 console.warn(`No response detected at ${config.baudRate} baud. Trying fallback baud ${altBaud}...`);
                 await this.reopenWithBaud(portPath, { ...config, baudRate: altBaud });
-                const responsiveAfter = await this.probeDeviceResponsive(2000);
-                if (!responsiveAfter) {
+                // The factory program talks at this speed and takes its time to start after the port is opened anew
+                responsive = await this.probeDeviceResponsive(4000);
+                if (!responsive && requireResponse) {
+                    throw Object.assign(new Error('The device does not answer'), { code: 'NO_RESPONSE' });
+                }
+                if (!responsive) {
                     console.warn('ESP32 still not responding after baud fallback. Continuing anyway.');
                 } else {
                     console.log(`✅ Baud fallback successful: now using ${altBaud}`);
                 }
             }
 
+            const firmware = responsive ? await this.detectFirmware() : null;
+            this.assertStillConnected();
+
             // Emit connection event
             this.eventEmitter.emit('connection-change', {
                 connected: true,
-                port: portPath
+                port: portPath,
+                firmware
             });
 
             console.log(`Successfully connected to ESP32 on ${portPath}`);
-            return { success: true, port: portPath };
+            return { success: true, port: portPath, responsive };
 
         } catch (error) {
             console.error('ESP32 connection failed:', error);
             await this.cleanup();
+            this.eventEmitter.emit('connection-change', {
+                connected: false,
+                port: null,
+                error: error.message
+            });
             
-            throw new Error(`Connection failed: ${error.message}`);
+            throw Object.assign(new Error(`Connection failed: ${error.message}`), { code: error.code });
+        }
+    }
+
+    /**
+     * What the board's program can do:
+     * 1 - only CPU, RAM, WPM and time
+     * 2 - also outfits, furs, temperatures and paws that follow every key
+     * 3 - also the bars screen and the user's own outfits
+     * 4 - also the orange fur and the light screen
+     * 5 - also the number of pressed keys
+     * 6 - also the dragon fur
+     */
+    async detectFirmware() {
+        const ask = async (question, start) => {
+            const answer = this.waitForResponse((line) => line.includes(start), 700).catch(() => null);
+            this.sendQuietly(question, 'high');
+            return answer;
+        };
+        // Older programs ignore questions they do not know
+        for (let attempt = 0; attempt < 2; attempt++) {
+            const level = await ask('FIRMWARE?', 'FIRMWARE:');
+            if (level) return Number(level.split('FIRMWARE:')[1]) || 3;
+            if (await ask('BRIGHTNESS?', 'Brightness')) return 2;
+        }
+        return 1;
+    }
+
+    assertStillConnected() {
+        if (!this.isConnected) {
+            throw new Error('Device disconnected while connecting');
         }
     }
 
     async reopenWithBaud(portPath, config) {
         await this.cleanup();
         console.log(`Re-opening port ${portPath} at baud ${config.baudRate}...`);
-        this.port = new SerialPort({ path: portPath, ...config });
+        this.port = new this.PortClass({ path: portPath, ...config });
         this.parser = this.port.pipe(new ReadlineParser({ delimiter: '\n' }));
         this.setupEventHandlers();
         await new Promise((resolve, reject) => {
@@ -175,7 +215,6 @@ class ESP32SerialManager {
         this.currentPortPath = portPath;
         this.isConnected = true;
         this.currentBaudRate = config.baudRate;
-        this.reconnectAttempts = 0;
         console.log('Waiting 1.5 seconds after baud change...');
         await this.sleep(1500);
         try { await this.sendTestPing(); } catch {}
@@ -184,33 +223,34 @@ class ESP32SerialManager {
 
     async probeDeviceResponsive(timeoutMs = 1500) {
         // Probe using PING/PONG since skin commands are removed
-        try { await this.sendCommand('PING', 'high'); } catch {}
-        return await this.waitForResponsePrefixes(['PONG', 'READY:', 'UPLOAD_', 'FILE_', 'SESSION_'], timeoutMs)
-            .catch(() => false);
+        const signs = ['PONG', 'READY:', 'UPLOAD_', 'FILE_', 'SESSION_'];
+        const answered = this.waitForResponse((line) => signs.some((sign) => line.includes(sign)), timeoutMs)
+            .then(() => true, () => false);
+        // Opening the port restarts the cat, and a cat that is still starting does not hear a question asked
+        // too early. So it is asked again and again until it answers or the time is up
+        const ask = () => { this.sendCommand('PING', 'high').catch(() => {}); };
+        ask();
+        const again = setInterval(ask, 400);
+        try {
+            return await answered;
+        } finally {
+            clearInterval(again);
+        }
     }
 
-    waitForResponsePrefixes(prefixes, timeoutMs = 1000) {
+    /** Waits for a line from the board that matches and returns it */
+    waitForResponse(matches, timeoutMs = 1000) {
         return new Promise((resolve, reject) => {
-            let timeoutId;
-            const onData = (data) => {
-                if (prefixes.some((p) => data.includes(p))) {
-                    cleanup();
-                    resolve(true);
-                }
+            const onData = (line) => {
+                if (matches(line)) finish(() => resolve(line));
             };
-            const cleanup = () => {
-                if (timeoutId) clearTimeout(timeoutId);
-                if (this.eventEmitter) this.eventEmitter.removeListener('serial-data', onData);
+            const finish = (settle) => {
+                clearTimeout(timer);
+                this.eventEmitter.removeListener('serial-data', onData);
+                settle();
             };
-            if (!this.eventEmitter) {
-                reject(new Error('EventEmitter not initialized'));
-                return;
-            }
+            const timer = setTimeout(() => finish(() => reject(new Error('No matching serial response within timeout'))), timeoutMs);
             this.eventEmitter.on('serial-data', onData);
-            timeoutId = setTimeout(() => {
-                cleanup();
-                reject(new Error('No matching serial response within timeout'));
-            }, timeoutMs);
         });
     }
 
@@ -221,11 +261,6 @@ class ESP32SerialManager {
         try {
             console.log('Disconnecting from ESP32...');
             
-            if (this.reconnectTimer) {
-                clearTimeout(this.reconnectTimer);
-                this.reconnectTimer = null;
-            }
-
             await this.cleanup();
 
             this.eventEmitter.emit('connection-change', {
@@ -267,13 +302,7 @@ class ESP32SerialManager {
             console.log('Sending initial sync...');
             
             // Send current time
-            const currentTime = new Date().toLocaleTimeString('en-US', { 
-                hour12: false, 
-                hour: '2-digit', 
-                minute: '2-digit' 
-            });
-            
-            await this.sendCommand(`TIME:${currentTime}`);
+            await this.sendCommand(`TIME:${this.formatTime()}`);
             await this.sleep(50);
             
             // Send initial stats (will be updated by monitoring systems)
@@ -312,9 +341,11 @@ class ESP32SerialManager {
                 if (command.startsWith('STATS_DATA:') || command.startsWith('STATS_CONFIG:')) {
                     // Remove any existing stats commands of the same type
                     const commandType = command.split(':')[0];
-                    this.lowPriorityQueue = this.lowPriorityQueue.filter(item => 
-                        !item.command.startsWith(commandType + ':')
-                    );
+                    this.lowPriorityQueue = this.lowPriorityQueue.filter(item => {
+                        const replaced = item.command.startsWith(commandType + ':');
+                        if (replaced) item.resolve();
+                        return !replaced;
+                    });
                     console.log('📊 COALESCING: Replaced stale', commandType, 'command');
                 }
                 this.lowPriorityQueue.push(queueItem);
@@ -322,6 +353,13 @@ class ESP32SerialManager {
 
             this.processCommandQueues();
         });
+    }
+
+    /**
+     * Send a command whose failure does not matter, e.g. a paw tap while the cable is being pulled
+     */
+    sendQuietly(command, priority = null) {
+        return this.sendCommand(command, priority).catch(() => {});
     }
 
     /**
@@ -340,6 +378,7 @@ class ESP32SerialManager {
         // HIGH PRIORITY: Keypress-driven animation commands (immediate visual feedback)
         if (command.startsWith('PAW_FRAME:') ||
             command === 'PAW_IDLE' ||
+            command === 'IDLE_START' ||
             command === 'KEYPRESS_EFFECTS_ON' ||
             command === 'KEYPRESS_EFFECTS_OFF' ||
             command === 'KEYPRESS_HAPPY_ON' ||
@@ -430,8 +469,16 @@ class ESP32SerialManager {
     async sendCommandNow(command, priority) {
         try {
             const fullCommand = `${command}\n`;
+            const port = this.port;
+            if (!port?.isOpen) {
+                throw new Error('Serial port is closed');
+            }
             await new Promise((resolve, reject) => {
-                this.port.write(fullCommand, (error) => {
+                // A write to a port that closes meanwhile may never call back
+                const onClose = () => reject(new Error('Serial port closed'));
+                port.once('close', onClose);
+                port.write(fullCommand, (error) => {
+                    port.removeListener('close', onClose);
                     if (error) {
                         reject(error);
                     } else {
@@ -461,122 +508,11 @@ class ESP32SerialManager {
     }
 
     /**
-     * Send combined stats to ESP32 using new enhanced protocol
+     * HH:MM with midnight as 00, the only form the firmware accepts
      */
-    async sendCombinedStats(systemStats, typingStats) {
-        try {
-            const wpm = Math.round(typingStats.wpm || 0);
-            
-            const wpmCommand = `WPM:${wpm}`;
-            await this.sendCommand(wpmCommand);
-            
-            // Send animation commands based on WPM  
-            await this.sendAnimationCommands(wpm, typingStats.isActive || false);
-            
-        } catch (error) {
-            console.error('Failed to send combined stats:', error);
-        }
-    }
-
-    /**
-     * Configure dynamic stats display on ESP32
-     * @param {Array} selectedStats - Array of stat names to display
-     */
-    async sendStatsConfiguration(selectedStats) {
-        try {
-            const config = selectedStats.join(',');
-            await this.sendCommand(`STATS_CONFIG:${config}`);
-            console.log('📊 Sent stats configuration:', config);
-        } catch (error) {
-            console.error('Failed to send stats configuration:', error);
-        }
-    }
-
-    /**
-     * Send dynamic stats data to ESP32
-     * @param {Object} statsData - Object containing stat values
-     */
-    async sendDynamicStats(statsData) {
-        try {
-            const values = Object.values(statsData).map(val => 
-                typeof val === 'number' ? Math.round(val * 10) / 10 : val
-            );
-            const data = values.join(',');
-            await this.sendCommand(`STATS_DATA:${data}`);
-        } catch (error) {
-            console.error('Failed to send dynamic stats:', error);
-        }
-    }
-
-    /**
-     * Send animation commands based on WPM (matching original engine.py)
-     */
-    async sendAnimationCommands(wpm, isTyping) {
-        try {
-            if (isTyping && wpm > 0) {
-                // Convert WPM to animation speed like original engine.py
-                const animationSpeed = this.wpmToAnimationSpeed(wpm);
-                await this.sendCommand(`SPEED:${animationSpeed}`);
-                
-                // Handle streak mode (65+ WPM like original)
-                if (wpm >= 65) {
-                    if (!this.streakModeActive) {
-                        await this.sendCommand('STREAK_ON');
-                        this.streakModeActive = true;
-                    }
-                } else {
-                    if (this.streakModeActive) {
-                        await this.sendCommand('STREAK_OFF');
-                        this.streakModeActive = false;
-                    }
-                }
-                
-                // Reset idle mode when typing starts
-                if (this.idleModeActive) {
-                    this.idleModeActive = false;
-                }
-                
-            } else {
-                // No typing - send STOP command like original engine.py
-                if (!this.idleModeActive) {
-                    await this.sendCommand('STOP');
-                    
-                    // Turn off streak when stopping
-                    if (this.streakModeActive) {
-                        await this.sendCommand('STREAK_OFF');
-                        this.streakModeActive = false;
-                    }
-                    
-                    this.idleModeActive = true;
-                }
-            }
-            
-        } catch (error) {
-            console.error('Failed to send animation commands:', error);
-        }
-    }
-
-    /**
-     * Convert WPM to animation speed (matching original engine.py algorithm)
-     */
-    wpmToAnimationSpeed(wpm) {
-        if (wpm <= 0) return 500; // Slow animation for no typing
-        
-        // Original engine.py thresholds:
-        // Slow: < 20 WPM -> speed 80+
-        // Normal: 20-40 WPM -> speed 80-150  
-        // Fast: 40+ WPM -> speed 150+
-        
-        const maxWpm = 200; // Max WPM cap
-        const minSpeed = 30; // Fastest animation (30ms)
-        const maxSpeed = 500; // Slowest animation (500ms)
-        
-        // Clamp WPM and calculate speed
-        const clampedWpm = Math.min(wpm, maxWpm);
-        const normalized = clampedWpm / maxWpm;
-        const speed = maxSpeed - (normalized * (maxSpeed - minSpeed));
-        
-        return Math.max(Math.min(Math.round(speed), maxSpeed), minSpeed);
+    formatTime(date = new Date()) {
+        const pad = (value) => String(value).padStart(2, '0');
+        return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
     }
 
     /**
@@ -584,12 +520,7 @@ class ESP32SerialManager {
      */
     async sendTimeUpdate() {
         try {
-            const currentTime = new Date().toLocaleTimeString('en-US', { 
-                hour12: false, 
-                hour: '2-digit', 
-                minute: '2-digit' 
-            });
-            await this.sendCommand(`TIME:${currentTime}`);
+            await this.sendCommand(`TIME:${this.formatTime()}`);
         } catch (error) {
             console.error('Failed to send time update:', error);
         }
@@ -644,47 +575,37 @@ class ESP32SerialManager {
             }
         });
 
+        const port = this.port;
+
         // Handle port errors
-        this.port.on('error', (error) => {
+        port.on('error', (error) => {
             console.error('Serial port error:', error);
-            this.handleConnectionError(error);
+            this.handleConnectionLost(port, error);
         });
 
         // Handle port close
-        this.port.on('close', () => {
+        port.on('close', () => {
             console.log('Serial port closed');
-            if (this.isConnected) {
-                this.handleConnectionError(new Error('Port closed unexpectedly'));
-            }
+            this.handleConnectionLost(port, new Error('Port closed unexpectedly'));
         });
     }
 
     /**
-     * Handle connection errors and attempt reconnection
+     * Report a lost connection. Reconnecting is up to AutoConnector.
      */
-    async handleConnectionError(error) {
-        console.error('Connection error occurred:', error);
-        
-        this.isConnected = false;
+    async handleConnectionLost(port, error) {
+        // Ignore ports already replaced or closed on purpose, and failures while opening
+        if (port !== this.port || !this.isConnected) {
+            return;
+        }
+
+        console.error('Connection lost:', error);
+        await this.cleanup();
         this.eventEmitter.emit('connection-change', {
             connected: false,
             port: null,
             error: error.message
         });
-
-        // Attempt reconnection if configured
-        if (this.reconnectAttempts < this.maxReconnectAttempts && this.currentPortPath) {
-            this.reconnectAttempts++;
-            console.log(`Attempting reconnection ${this.reconnectAttempts}/${this.maxReconnectAttempts}...`);
-            
-            this.reconnectTimer = setTimeout(async () => {
-                try {
-                    await this.connectToDevice(this.currentPortPath);
-                } catch (reconnectError) {
-                    console.error('Reconnection failed:', reconnectError);
-                }
-            }, 3000);
-        }
     }
 
     /**
@@ -692,9 +613,11 @@ class ESP32SerialManager {
      */
     async cleanup() {
         this.isConnected = false;
+        const unsent = [...this.highPriorityQueue, ...this.lowPriorityQueue];
         this.highPriorityQueue = [];
         this.lowPriorityQueue = [];
         this.isProcessingQueues = false;
+        unsent.forEach(({ reject }) => reject(new Error('Disconnected from ESP32')));
         
         if (this.parser) {
             this.parser.removeAllListeners();

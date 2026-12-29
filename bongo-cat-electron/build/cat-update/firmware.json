@@ -1,0 +1,20 @@
+{
+ "level": 16,
+ "name": "1.38",
+ "size": 2196240,
+ "md5": "dbd8d6fde2ffa9e867bda3ad8b64396c",
+ "parts": {
+  "bootloader": {
+   "size": 25168,
+   "md5": "7f2ad77a8defd1a14a9753f6ddd00a09"
+  },
+  "partitions": {
+   "size": 3072,
+   "md5": "70007348574201233bc0cb17155e9d12"
+  },
+  "otadata": {
+   "size": 8192,
+   "md5": "e6327541e2dc394ca2c3b3280ac0f39f"
+  }
+ }
+}

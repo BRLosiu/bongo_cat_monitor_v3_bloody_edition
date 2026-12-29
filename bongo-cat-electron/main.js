@@ -1,35 +1,73 @@
-const { app, BrowserWindow, ipcMain, Menu, Tray, nativeImage } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, Menu, Tray, nativeImage, screen } = require('electron');
 const path = require('path');
 const { EventEmitter } = require('events');
-const { spawn, execFile } = require('child_process');
-const fs = require('fs');
+const { execFile } = require('child_process');
 
 const isWindows = process.platform === 'win32';
 
 // EVENT CONSTANTS - Fix potential event name mismatches
 const EVT_ENHANCED_STATS = 'enhanced-stats';
-const EVT_SYSTEM_STATS = 'system-stats';
 
 // Import our custom modules
 const SettingsManager = require('./src/settings');
 const ESP32SerialManager = require('./src/serial');
 const SystemMonitor = require('./src/system-monitor');
+const SensorReader = require('./src/sensor-reader');
+const LegacyCat = require('./src/legacy-cat');
+const Store = require('electron-store');
+const { OutfitStore, PREFIX: OWN_OUTFIT } = require('./src/outfit-store');
+const OutfitSender = require('./src/outfit-sender');
+const { findExtraOutfit, findRedrawnOutfit, PREFIX: EXTRA_OUTFIT } = require('./src/extra-outfits');
+const { PETS_SINCE, PET_COLORS_SINCE, normalizePet, normalizePetColor, petColorFor } = require('./src/pets');
 const KeyboardMonitor = require('./src/keyboard-monitor');
+const PawTapper = require('./src/paw-tapper');
+const { AutoConnector } = require('./src/auto-connect');
+const { CatUpdater } = require('./src/cat-updater');
+const { TypingLog, normalizeOnCat } = require('./src/typing-log');
+const { cardPixels } = require('./src/color-card');
+const { normalizeDisplaySettings, toDeviceCommands, toRoomCommand } = require('./src/display-settings');
+const autostart = require('./src/windows-autostart');
 // SkinManager removed in stock-only mode
 
 const isDev = process.argv.includes('--dev');
+const HIDDEN_ARG = '--hidden'; // Start in the tray, used by autostart
+const QUIT_ARG = '--quit'; // Tells the copy that is running to quit; the installer uses it before replacing the files
 
 // Keep a global reference of the window object
 let mainWindow;
 let tray;
 let isQuitting = false;
+let autostartEnabled = false;
 
 // Initialize global instances
 let eventEmitter;
 let settingsManager;
+
+// The app's language: the user's choice ('pl' or 'en'), or with 'auto' the system's: Polish there, English elsewhere.
+// The texts in this file are Polish; say() gives them in the language (see renderer/lang.js).
+const { translator } = require('./renderer/lang');
+const LANGUAGES = ['auto', 'pl', 'en'];
+function languageChoice() {
+  const saved = settingsManager ? settingsManager.get('language', 'auto') : 'auto';
+  return LANGUAGES.includes(saved) ? saved : 'auto';
+}
+function language() {
+  const forced = process.env.BONGO_CAT_LANGUAGE; // For tests
+  if (forced === 'pl' || forced === 'en') return forced;
+  const choice = languageChoice();
+  return choice !== 'auto' ? choice : (String(app.getLocale()).toLowerCase().startsWith('pl') ? 'pl' : 'en');
+}
+const say = (text) => translator(language())(text);
 let esp32SerialManager;
 let systemMonitor;
 let keyboardMonitor;
+let sensorReader = null;
+let legacyCat;
+let outfitStore;
+let outfitSender;
+let appearanceQueue = Promise.resolve(); // One change of outfit at a time
+let autoConnector;
+let catUpdater; // Writes the program that came with the app onto the cat
 // skinManager removed in stock-only mode
 
 // Global stats configuration (LHM integration - removing storage/network)
@@ -42,31 +80,19 @@ let lastKeyboardPermissionStatus = {
   platform: process.platform
 };
 let lastWpmSent = -1;
+// Typing statistics: what the days of typing leave behind, and what of it the cat shows beside the clock
+const TYPING_SINCE = 10; // The first program of the cat that shows more than the speed, and cheers for a record
+const RESTS_SINCE = 14; // The first one that is not woken up for good when sparks and the smile are switched off
+let restWhenConnected = () => {}; // Tells a cat that has just connected that nobody types, so that it may fall asleep
+let typingLog;
+let typingOnCat = 'wpm';
+let lastTypingLine = '';
+let lastWpm = 0;
 let lastWpmSentTime = 0;
-
-// LHM (LibreHardwareMonitor) Configuration
-const LHM_NAMESPACES = ['root\\LibreHardwareMonitor', 'root\\OpenHardwareMonitor'];
-const LHM_CONFIG = {
-  enabled: isWindows,                  // Feature flag to enable/disable LHM
-  bundledExePath: null,                // Will be set to bundled LHM exe path
-  autoStart: true,                     // Auto-start LHM if not running
-  terminateOnQuit: false,              // Leave LHM running on app quit (default)
-  wmiNamespaces: LHM_NAMESPACES,
-  healthCheckTimeoutMs: 3000,          // Timeout for WMI health check
-  startupTimeoutMs: 5000,              // Timeout for LHM startup
-  debugMode: false                     // Reduced debug output for better performance
-};
-let activeLhmNamespace = LHM_CONFIG.wmiNamespaces[0];
-
-// LHM Process State
-let lhmProcessManager = {
-  isRunning: false,
-  isAvailable: false,
-  childProcess: null,
-  lastHealthCheck: 0,
-  consecutiveFailures: 0,
-  maxFailures: 5
-};
+let lastConnectionStatus = { connected: false, port: null };
+let lastEnhancedStats = null;
+let boardSaveTimer = null;
+let lastSentStatsConfig = null; // The board forgets its stats when it restarts, so this is cleared on connect
 
 // Monitoring state
 let monitoringActive = false;
@@ -78,49 +104,29 @@ if (isDev) {
   console.log('Running in development mode');
 }
 
-// Skin tier configuration
-const SKIN_TIERS = {
-  1: ['stock'],
-  2: ['stock', 'siamese'],
-  3: ['stock', 'siamese', 'demon', 'cyber']
-};
-
-const SKIN_PASSWORDS = {
-  ch0nky: 2,
-  gig4cat: 3
-};
-
-function clampTier(tier) {
-  if (typeof tier !== 'number' || Number.isNaN(tier)) return 1;
-  if (tier < 1) return 1;
-  if (tier > 3) return 3;
-  return Math.floor(tier);
-}
-
-function getAllowedSkinsForTier(tier) {
-  const clamped = clampTier(tier);
-  return SKIN_TIERS[clamped] || SKIN_TIERS[1];
-}
+// Furs the board knows
+const SKINS = ['stock', 'siamese', 'cyber', 'demon']; // The author's own furs
+// The program of the cat that first knew each of the newer furs
+const SKIN_SINCE = {};
 
 function normalizeSkinName(skin) {
-  return (skin || '').toString().trim().toLowerCase();
+  const name = (skin || '').toString().trim().toLowerCase();
+  return SKINS.includes(name) ? name : 'stock';
 }
 
-function sanitizeSkinForCurrentTier(requestedSkin) {
-  const normalized = normalizeSkinName(requestedSkin);
-  const tier = settingsManager?.getSkinTier?.() || 1;
-  const allowed = getAllowedSkinsForTier(tier);
-  if (!normalized || normalized === 'stock' || normalized === 'off') {
-    return 'stock';
-  }
-  return allowed.includes(normalized) ? normalized : null;
-}
+// A window that sits in the tray is closed for good after a moment: the page and its drawing cost about 80 MB,
+// and everything the cat needs runs here, outside the window. It is built again when the user asks for it.
+const PARK_DELAY_MS = 3000; // Long enough for the page to save a change made just before closing
+let parkTimer = null;
+let windowParkedInTray = false;
+let settingsRequested = false; // "Ustawienia" was chosen in the tray while there was no window
 
 function createWindow() {
+  windowParkedInTray = false;
   // Create the browser window
   mainWindow = new BrowserWindow({
     width: 1120,
-    height: 760,
+    height: Math.min(1030, screen.getPrimaryDisplay().workAreaSize.height),
     minWidth: 960,
     minHeight: 640,
     webPreferences: {
@@ -131,21 +137,20 @@ function createWindow() {
     },
     icon: path.join(__dirname, 'assets', 'icons', 'icon.png'),
     show: false, // Don't show until ready
-    titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default'
+    backgroundColor: '#2b1c40',
+    // The page draws its own title bar; on Windows the system adds its buttons on top
+    titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : isWindows ? 'hidden' : 'default',
+    titleBarOverlay: isWindows ? { color: '#2b1c40', symbolColor: '#c3b0d9', height: 35 } : false
   });
 
   // Load the app
   mainWindow.loadFile('renderer/index.html');
 
-  // Show window when ready to prevent visual flash
-  mainWindow.once('ready-to-show', () => {
-    if (process.platform === 'win32') {
-      mainWindow.maximize();
-    } else {
-      mainWindow.center();
-    }
-    mainWindow.show();
-    
+  // Not 'ready-to-show': with a custom title bar it does not always come.
+  // The window has the page's colour from the start, so nothing flashes.
+  mainWindow.webContents.once('did-finish-load', () => {
+    showWindow();
+
     // Open DevTools in development
     if (isDev) {
       mainWindow.webContents.openDevTools();
@@ -159,9 +164,11 @@ function createWindow() {
 
   // Handle window close (minimize to tray instead of quit)
   mainWindow.on('close', (event) => {
-    if (!isQuitting && process.platform === 'darwin') {
+    const hidesToTray = process.platform === 'darwin' ||
+      (isWindows && settingsManager?.shouldMinimizeToTray());
+    if (!isQuitting && hidesToTray) {
       event.preventDefault();
-      mainWindow.hide();
+      parkWindow();
     }
   });
 
@@ -174,52 +181,118 @@ function createWindow() {
   });
 }
 
+/** Hides the window at once and closes it for good a moment later, unless it is shown again meanwhile */
+function parkWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.hide();
+  clearTimeout(parkTimer);
+  parkTimer = setTimeout(() => {
+    if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isVisible()) return;
+    windowParkedInTray = true; // So that the app does not take the missing window for a reason to quit
+    mainWindow.destroy();
+  }, PARK_DELAY_MS);
+}
+
+function showWindow() {
+  clearTimeout(parkTimer);
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow(); // It shows itself once its page is loaded
+    return;
+  }
+  if (mainWindow.isMinimized()) {
+    mainWindow.restore();
+  }
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+/** A hidden window draws nothing, so live numbers and paw taps are not sent to it; it catches up within a second of being shown */
+const isWindowWatched = () => Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible());
+
+function sendToWindow(channel, data) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(channel, data);
+  }
+}
+
 function createTray() {
   // Create tray icon
   const iconPath = path.join(__dirname, 'assets', 'icons', 'tray.png');
   const trayIcon = nativeImage.createFromPath(iconPath);
   tray = new Tray(trayIcon.resize({ width: 16, height: 16 }));
 
-  // Create context menu
-  const contextMenu = Menu.buildFromTemplate([
+  updateTrayMenu();
+  tray.setToolTip('Bongo Cat');
+
+  // Handle tray click
+  tray.on('click', () => {
+    if (mainWindow?.isVisible() && !mainWindow.isMinimized()) {
+      parkWindow();
+    } else {
+      showWindow();
+    }
+  });
+
+  if (isWindows) {
+    refreshAutostartState();
+  }
+}
+
+function updateTrayMenu() {
+  tray.setContextMenu(Menu.buildFromTemplate([
     {
-      label: 'Show Bongo Cat',
-      click: () => {
-        if (mainWindow) {
-          mainWindow.show();
-          mainWindow.focus();
-        }
-      }
+      label: say('Pokaż Bongo Cat'),
+      click: showWindow
     },
     {
-      label: 'Settings',
+      label: say('Ustawienia'),
       click: () => {
-        if (mainWindow) {
-          mainWindow.show();
-          mainWindow.focus();
-          mainWindow.webContents.send('show-settings');
-        }
+        const isLoaded = Boolean(mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isLoading());
+        showWindow();
+        if (isLoaded) sendToWindow('show-settings');
+        else settingsRequested = true; // The new window asks for it when it is ready
       }
     },
+    ...(isWindows ? [{
+      label: say('Uruchamiaj razem z Windowsem'),
+      type: 'checkbox',
+      checked: autostartEnabled,
+      click: (item) => setAutostart(item.checked)
+    }] : []),
     { type: 'separator' },
     {
-      label: 'Quit Bongo Cat',
+      label: say('Zakończ Bongo Cat'),
       click: () => {
+        if (staysForCatUpdate()) return;
         isQuitting = true;
         app.quit();
       }
     }
-  ]);
+  ]));
+}
 
-  tray.setContextMenu(contextMenu);
-  tray.setToolTip('Bongo Cat - ESP32 Desktop Companion');
+async function refreshAutostartState() {
+  try {
+    autostartEnabled = await autostart.isEnabled(process.execPath);
+  } catch (error) {
+    console.error('Failed to check autostart:', error);
+  }
+  updateTrayMenu();
+}
 
-  // Handle tray click
-  tray.on('click', () => {
-    if (mainWindow) {
-      mainWindow.isVisible() ? mainWindow.hide() : mainWindow.show();
+async function setAutostart(enabled) {
+  try {
+    if (enabled) {
+      const appArgs = app.isPackaged ? [] : [app.getAppPath()];
+      await autostart.enable({ exePath: process.execPath, args: [...appArgs, HIDDEN_ARG] });
+    } else {
+      await autostart.disable();
     }
-  });
+  } catch (error) {
+    console.error('Failed to change autostart:', error);
+    dialog.showErrorBox('Bongo Cat', `${say('Nie udało się zmienić uruchamiania razem z Windowsem.')}\n\n${error.message}`);
+  }
+  await refreshAutostartState();
 }
 
 // Initialize application modules
@@ -231,8 +304,31 @@ function initializeModules() {
     // Initialize managers
     settingsManager = new SettingsManager();
     esp32SerialManager = new ESP32SerialManager(eventEmitter);
-    systemMonitor = new SystemMonitor(eventEmitter);
+    if (isWindows) {
+      const resources = app.isPackaged ? process.resourcesPath : path.join(__dirname, 'build');
+      sensorReader = new SensorReader({ libraryDir: path.join(resources, 'LibreHardwareMonitor') });
+      sensorReader.start();
+      catUpdater = new CatUpdater({ dir: path.join(resources, 'cat-update'), dataDir: app.getPath('userData') });
+    }
+    systemMonitor = new SystemMonitor(eventEmitter, sensorReader);
+    legacyCat = new LegacyCat((command) => esp32SerialManager.sendQuietly(command));
+    outfitStore = new OutfitStore(new Store({ name: 'bongo-cat-outfits' }));
+    outfitSender = new OutfitSender(esp32SerialManager);
     keyboardMonitor = new KeyboardMonitor(eventEmitter);
+    currentStatsConfig = settingsManager.getDisplaySettings().selectedStats || currentStatsConfig;
+    typingOnCat = normalizeOnCat(settingsManager.getDisplaySettings().typingOnCat);
+    const typingStore = new Store({ name: 'bongo-cat-typing' });
+    typingLog = new TypingLog({ saved: typingStore.store, save: (data) => typingStore.set(data), onRecord: cheerForRecord });
+    eventEmitter.on('key-counted', ({ time, isCorrection }) => typingLog.press(time, isCorrection));
+    setInterval(showTypingLog, 1000);
+    setInterval(() => typingLog.flush(), 15000);
+    autoConnector = new AutoConnector({
+      serial: esp32SerialManager,
+      getOptions: () => settingsManager.getESP32Settings(),
+      getRemembered: () => settingsManager.getRememberedDevice(),
+      remember: (device) => settingsManager.saveRememberedDevice(device),
+      onConnecting: (port) => setConnectionStatus({ connected: 'connecting', port })
+    });
     if (keyboardMonitor?.getPermissionStatus) {
       lastKeyboardPermissionStatus = keyboardMonitor.getPermissionStatus();
     }
@@ -246,67 +342,249 @@ function initializeModules() {
   }
 }
 
+function setConnectionStatus(status) {
+  lastConnectionStatus = status;
+  sendToWindow('connection-change', status);
+}
+
+// Bring a freshly connected board in line with everything the user has saved
+async function applySavedSettingsToDevice() {
+  lastSentStatsConfig = null;
+  lastWpmSent = -1;
+  lastTypingLine = '';
+  colorCardShown = false; // A cat that connects anew gets its saved look
+
+  try {
+    await sendDisplaySettingsToDevice(settingsManager.getDisplaySettings());
+    sendEnhancedStatsToESP32(lastEnhancedStats);
+    // Last, because an outfit may be a picture that takes a few seconds to send
+    const appearance = settingsManager.getAppearance();
+    if (appearance.rememberOnStartup) {
+      await sendAppearanceToDevice(appearance);
+    }
+    restWhenConnected();
+  } catch (error) {
+    console.error('Failed to apply saved settings on connect:', error);
+  }
+}
+
+// ---------- The colour card ----------
+
+// The card is a tool for measuring a screen, not something people need: the window offers it only when the app
+// was started with this argument
+const COLOR_CARD_ARG = '--color-card';
+let colorCardShown = false;
+
+/**
+ * Shows the card of colour patches on the cat in place of its outfit (the cat itself, not a pet, so that the
+ * card is drawn), or puts the saved fur, outfit and pet back. For a photo that tells how the cat's screen renders colours.
+ */
+async function showColorCard(show) {
+  if (!esp32SerialManager?.getConnectionStatus().isConnected) return { success: false, error: 'not connected' };
+  if (!(lastConnectionStatus.firmware >= 3)) return { success: false, error: 'old program' };
+  try {
+    if (show) {
+      await appearanceQueue;
+      if (lastConnectionStatus.firmware >= PETS_SINCE) await esp32SerialManager.sendCommand('PET:OFF', 'high');
+      await outfitSender.send({ pixels: cardPixels().toString('base64') });
+      await esp32SerialManager.sendCommand('ELEMENT:custom', 'high');
+    } else {
+      await sendAppearanceToDevice(settingsManager.getAppearance());
+    }
+    colorCardShown = show === true;
+    return { success: true, shown: colorCardShown };
+  } catch (error) {
+    console.error('The colour card:', error);
+    return { success: false, error: error.message };
+  }
+}
+
+// ---------- Typing statistics ----------
+
+/** Once a second: the window gets the numbers, the cat the one it shows beside the clock and the best speed of the day */
+function showTypingLog() {
+  if (!typingLog) return;
+  const now = Date.now();
+  const onCat = typingLog.forCat(typingOnCat, lastWpm, now);
+  if (isWindowWatched()) sendToWindow('typing-log', { ...typingLog.summary(now), choice: typingOnCat, onCat });
+  if (lastConnectionStatus.connected !== true || !(lastConnectionStatus.firmware >= TYPING_SINCE)) return;
+  // The speed itself goes out with every WPM: line; here the cat is only told that it is the speed it shows
+  const line = `TYPING:${onCat.label}:${onCat.label === 'WPM' ? 0 : onCat.value}:${onCat.top}`;
+  if (line === lastTypingLine) return;
+  lastTypingLine = line;
+  esp32SerialManager.sendQuietly(line);
+}
+
+/** The best speed of the day was beaten: the cat cheers, and so does its picture in the window */
+function cheerForRecord() {
+  if (lastConnectionStatus.connected === true && lastConnectionStatus.firmware >= TYPING_SINCE) esp32SerialManager.sendQuietly('CHEER', 'high');
+  sendToWindow('cat-animation', { cheer: true });
+}
+
+// ---------- A new program for the cat ----------
+
+/** While the cat's program is being written the app does not quit: the cat would be left without one. The window says why */
+function staysForCatUpdate() {
+  if (!catUpdater?.running) return false;
+  showWindow();
+  sendToWindow('cat-update-state', { stage: 'stay' });
+  return true;
+}
+
+/** What the window needs to offer an update: the level of the program the app brought, or that there is none */
+function getCatUpdate() {
+  const bundled = catUpdater?.bundled() || null;
+  return { available: bundled !== null, level: bundled?.level ?? null, name: bundled?.name ?? '', running: Boolean(catUpdater?.running) };
+}
+
+/**
+ * Writes the program onto the cat on this port. The flasher needs the port for itself, so the cat is
+ * disconnected first; afterwards the app connects again, whatever the outcome.
+ */
+let answerCatUpdate = null; // Set while the flasher waits for the user's answer about preparing a factory cat
+
+/** The window is asked, and the dialog there answers through 'answer-cat-update'. No window, or no answer in time, is a no */
+function askAboutPreparingCat() {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => answerCatUpdate?.(false), 9 * 60 * 1000);
+    answerCatUpdate = (yes) => {
+      clearTimeout(timer);
+      answerCatUpdate = null;
+      resolve(yes === true);
+    };
+    if (!mainWindow || mainWindow.isDestroyed()) answerCatUpdate(false);
+    else sendToWindow('cat-update-state', { stage: 'ask-prepare' });
+  });
+}
+
+async function updateCat(port) {
+  if (!catUpdater || !autoConnector) return { success: false, reason: 'missing' };
+  if (catUpdater.running) return { success: false, reason: 'running' };
+  const path_ = typeof port === 'string' && port ? port : lastConnectionStatus.port;
+  if (!path_) return { success: false, reason: 'busy' };
+  await autoConnector.disconnect(); // Also keeps the app from reaching for the port while it is being written to
+  outfitSender?.reset();
+  let result;
+  try {
+    result = await catUpdater.run({ port: path_, onAskPrepare: askAboutPreparingCat, onState: (state) => sendToWindow('cat-update-state', state) });
+  } catch (error) {
+    console.error('Updating the cat failed:', error);
+    result = { success: false, reason: 'unknown' };
+  }
+  answerCatUpdate?.(false);
+  // The cat restarts with its new program; give it a moment, then connect as if the user had asked
+  setTimeout(() => autoConnector.connect(path_).catch((error) => console.warn('Connecting after the update:', error.message)), result.success ? 3000 : 500);
+  return result;
+}
+
+function sendAppearanceToDevice(appearance) {
+  const change = appearanceQueue.then(() => changeAppearanceOnDevice(appearance));
+  appearanceQueue = change.catch(() => {});
+  return change;
+}
+
+async function changeAppearanceOnDevice({ skin, element, pet, petColor }) {
+  // The colour comes before the pet, so that the pet appears in it at once. A pet without colour versions gets OFF
+  if (lastConnectionStatus.firmware >= PET_COLORS_SINCE) {
+    await esp32SerialManager.sendCommand(`PET_COLOR:${petColorFor(pet, petColor) || 'OFF'}`, 'high');
+  }
+  // A pet instead of the cat. The cat's fur and outfit are still sent: they are what shows once the cat is back,
+  // and all that an older program of the cat can show
+  if (lastConnectionStatus.firmware >= PETS_SINCE) {
+    await esp32SerialManager.sendCommand(`PET:${normalizePet(pet) || 'OFF'}`, 'high');
+  }
+  const fur = normalizeSkinName(skin);
+  // A cat that does not know a newer fur would keep the one it had before
+  const isKnown = lastConnectionStatus.firmware >= (SKIN_SINCE[fur] || 0);
+  await esp32SerialManager.sendCommand(`SKIN:${isKnown ? fur : 'stock'}`, 'high');
+  let name = (element || '').trim().toLowerCase() || 'OFF';
+  // The board has no picture of these outfits, or an older one, so the picture is sent first
+  const outfit = lastConnectionStatus.firmware >= 3 ? outfitStore.find(name) || findExtraOutfit(name, fur) || findRedrawnOutfit(name) : null;
+  if (outfit) {
+    await outfitSender.send(outfit);
+    name = 'custom';
+  } else if (name.startsWith(OWN_OUTFIT) || name.startsWith(EXTRA_OUTFIT)) {
+    name = 'OFF';
+  }
+  await esp32SerialManager.sendCommand(`ELEMENT:${name}`, 'high');
+}
+
+const ROOM_SINCE = 11; // The first program of the cat that knows own colours of the wall and the desk
+
+async function sendDisplaySettingsToDevice(settings) {
+  for (const command of toDeviceCommands(settings)) {
+    await esp32SerialManager.sendCommand(command, 'high');
+  }
+  const room = toRoomCommand(settings);
+  if (room && lastConnectionStatus.firmware >= ROOM_SINCE) await esp32SerialManager.sendCommand(room, 'high');
+}
+
+// Also store the settings in the board's own memory, for when it runs without the app.
+// That memory wears out, so it is written only once the user stops changing things.
+function saveSettingsOnBoardSoon() {
+  clearTimeout(boardSaveTimer);
+  boardSaveTimer = setTimeout(() => {
+    if (esp32SerialManager.getConnectionStatus().isConnected) {
+      esp32SerialManager.sendQuietly('SAVE_SETTINGS', 'high');
+    }
+  }, 3000);
+}
+
+// Keep the clock on the board right, whether or not the window is open
+function startClockSync() {
+  let lastMinute = null;
+  setInterval(() => {
+    const minute = new Date().getMinutes();
+    if (minute === lastMinute || !esp32SerialManager.getConnectionStatus().isConnected) return;
+    lastMinute = minute;
+    esp32SerialManager.sendTimeUpdate();
+  }, 1000);
+}
+
+// Send enhanced stats to ESP32 using dynamic protocol
+function sendEnhancedStatsToESP32(stats) {
+  if (lastConnectionStatus.firmware === 1) {
+    if (stats) legacyCat.showStats(stats);
+    return;
+  }
+
+  const shownStats = currentStatsConfig;
+
+  // Send configuration ONLY when it actually changes
+  const configString = shownStats.join(',');
+  if (configString !== lastSentStatsConfig) {
+    lastSentStatsConfig = configString;
+    esp32SerialManager.sendQuietly(`STATS_CONFIG:${configString}`);
+  }
+
+  if (!stats || uploadActive || shownStats.length === 0) return;
+
+  const values = {
+    cpu: stats.cpu?.usage,
+    cpu_temp: stats.cpu?.temperature,
+    memory: stats.memory?.usage,
+    gpu: stats.gpu?.usage,
+    gpu_temp: stats.gpu?.temperature
+  };
+  const data = shownStats.map((stat) => Math.round(values[stat] || 0));
+  esp32SerialManager.sendQuietly(`STATS_DATA:${data.join(',')}`);
+}
+
 // Setup event forwarding from modules to renderer
 function setupEventForwarding() {
-  eventEmitter.on('connection-change', async (data) => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('connection-change', data);
-    }
-
-    // On connect, apply saved appearance (skin + element)
-    try {
-      const isConnected = data && (data.connected === true || esp32SerialManager?.getConnectionStatus()?.isConnected);
-      if (isConnected && settingsManager) {
-        const appearance = settingsManager.get('appearance', { skin: 'stock', element: '', rememberOnStartup: true });
-        if (appearance.rememberOnStartup) {
-          const allowedSkin = sanitizeSkinForCurrentTier(appearance.skin) || 'stock';
-          if (allowedSkin === 'stock' || allowedSkin === 'off') {
-            await esp32SerialManager?.sendCommand('SKIN:STOCK', 'high');
-          } else {
-            if (allowedSkin !== normalizeSkinName(appearance.skin)) {
-              console.warn(`Requested skin '${appearance.skin}' not allowed for current tier. Falling back to '${allowedSkin}'.`);
-            }
-            await esp32SerialManager?.sendCommand(`SKIN:${allowedSkin}`, 'high');
-          }
-          const elementName = (appearance.element || '').trim();
-          const normalizedElement = elementName.toLowerCase();
-          if (normalizedElement) {
-            await esp32SerialManager?.sendCommand(`ELEMENT:${normalizedElement}`, 'high');
-          } else {
-            // Ensure overlay is cleared if empty element
-            await esp32SerialManager?.sendCommand('ELEMENT:OFF', 'high');
-          }
-        }
-      }
-    } catch (e) {
-      console.error('Failed to auto-apply appearance on connect:', e);
+  eventEmitter.on('connection-change', (data) => {
+    setConnectionStatus(data);
+    if (data.connected === true) {
+      legacyCat.reset();
+      outfitSender.reset();
+      applySavedSettingsToDevice();
     }
   });
-  
-  // Enhanced stats handler for new dynamic system
-  let lastSystemStats = { cpu: 0, memory: 0 };
-  let lastEnhancedStats = null;
-  let lastTypingStats = { wpm: 0, isActive: false };
-  // lastTypingStats initialized for animation system
-  
-  eventEmitter.on('system-stats', (stats) => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('system-stats', stats);
-    }
-    
-    // Cache system stats for combined sending
-    lastSystemStats = stats;
-  });
-  
-  // Startup verification
-  setTimeout(() => {
-    console.log('📊 Event system ready with listeners:', Object.keys(eventEmitter._events || {}).length);
-  }, 1000);
 
   // Handle enhanced stats from the new system monitor
   eventEmitter.on(EVT_ENHANCED_STATS, (stats) => {
     
-    if (mainWindow && !mainWindow.isDestroyed()) {
+    if (isWindowWatched()) {
       mainWindow.webContents.send('enhanced-stats', stats);
     }
     
@@ -315,21 +593,16 @@ function setupEventForwarding() {
     
       // STATS ONLY - No animation commands (animations now driven by keypress events only)
       if (esp32SerialManager && esp32SerialManager.getConnectionStatus().isConnected) {
-        console.log('📊 Sending stats only (no animations) via original ESP32 commands');
         sendEnhancedStatsToESP32(stats);
-      } else {
-        console.log('📊 ESP32 NOT CONNECTED - stats not sent');
       }
   });
   
   eventEmitter.on('typing-stats', (stats) => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
+    lastWpm = Math.max(0, Math.round(stats?.wpm || 0));
+    if (isWindowWatched()) {
       mainWindow.webContents.send('typing-stats', stats);
     }
     
-    // Cache typing stats for combined sending
-    lastTypingStats = stats;
-
     if (esp32SerialManager && esp32SerialManager.getConnectionStatus().isConnected) {
       const now = Date.now();
       const wpmRounded = Math.max(0, Math.round(stats?.wpm || 0));
@@ -338,24 +611,31 @@ function setupEventForwarding() {
         (wpmRounded !== lastWpmSent || (now - lastWpmSentTime) > 1000);
 
       if (shouldSend) {
-        esp32SerialManager.sendCommand(`WPM:${wpmRounded}`);
+        esp32SerialManager.sendQuietly(`WPM:${wpmRounded}`);
+        if (lastConnectionStatus.firmware === 1) legacyCat.showTyping(wpmRounded);
         lastWpmSent = wpmRounded;
         lastWpmSentTime = now;
       }
     }
   });
 
+  let restAfterTyping = () => {};
+  let sparksAreOn = false; // The app has sparks switched on: typing has gone on for 5 s, breaks of up to 3 s included
+  let catRests = true;     // The cat was last told that nobody types
   // CONTINUOUS TYPING EFFECTS: Handle 5-second threshold for click effects
   eventEmitter.on('typing-effects', (effectData) => {
+    sparksAreOn = effectData.action === 'enable';
+    if (isWindowWatched()) sendToWindow('cat-animation', { sparks: effectData.action === 'enable' });
     if (uploadActive) return;
     if (esp32SerialManager && esp32SerialManager.getConnectionStatus().isConnected) {
       if (effectData.action === 'enable') {
         // Use new keypress-compatible command for effects
-        esp32SerialManager.sendCommand('KEYPRESS_EFFECTS_ON', 'high');
+        esp32SerialManager.sendQuietly('KEYPRESS_EFFECTS_ON', 'high');
         console.log('✨ Enabled typing effects after 5 seconds of continuous typing');
       } else if (effectData.action === 'disable') {
         // Return to normal typing state
-        esp32SerialManager.sendCommand('KEYPRESS_EFFECTS_OFF', 'high');
+        esp32SerialManager.sendQuietly('KEYPRESS_EFFECTS_OFF', 'high');
+        restAfterTyping();
         console.log('✨ Disabled typing effects - returned to normal');
       }
     } else {
@@ -365,15 +645,17 @@ function setupEventForwarding() {
 
   // CONTINUOUS TYPING HAPPY FACE: Handle 10-second threshold for happy face
   eventEmitter.on('typing-happy-face', (happyData) => {
+    if (isWindowWatched()) sendToWindow('cat-animation', { happy: happyData.action === 'enable' });
     if (uploadActive) return;
     if (esp32SerialManager && esp32SerialManager.getConnectionStatus().isConnected) {
       if (happyData.action === 'enable') {
         // Use new keypress-compatible command for happy face + effects
-        esp32SerialManager.sendCommand('KEYPRESS_HAPPY_ON', 'high');
+        esp32SerialManager.sendQuietly('KEYPRESS_HAPPY_ON', 'high');
         console.log('😊 Enabled happy face after 10 seconds of continuous typing');
       } else if (happyData.action === 'disable') {
         // Disable happy face + effects
-        esp32SerialManager.sendCommand('KEYPRESS_HAPPY_OFF', 'high');
+        esp32SerialManager.sendQuietly('KEYPRESS_HAPPY_OFF', 'high');
+        restAfterTyping();
         console.log('😊 Disabled happy face - returned to normal');
       }
     } else {
@@ -382,10 +664,34 @@ function setupEventForwarding() {
   });
 
   // KEYPRESS-DRIVEN ANIMATION: Listen for animation frame events
+  const pawTapper = new PawTapper((command) => esp32SerialManager.sendQuietly(command, 'high'));
+  let lastTapAt = 0;
+  // Sparks and the smile are switched off a few seconds after the typing ended. A cat's program older than level 14
+  // takes that as "typing again": it puts a paw on the keys, keeps it there and never falls asleep. Telling such a
+  // cat once more that nobody types puts it right.
+  restAfterTyping = () => {
+    if (lastConnectionStatus.firmware >= RESTS_SINCE || Date.now() - lastTapAt <= 600) return;
+    if (!uploadActive && esp32SerialManager.getConnectionStatus().isConnected) pawTapper.idle();
+  };
+  restWhenConnected = () => { if (Date.now() - lastTapAt > 600) { catRests = true; pawTapper.idle(); } };
   eventEmitter.on('animation-frame', (frameData) => {
-    if (uploadActive) return;
-    if (esp32SerialManager && esp32SerialManager.getConnectionStatus().isConnected) {
-      sendAnimationFrame(frameData, frameData.isIdle || false);
+    const idle = frameData.isIdle || frameData.frame === 'IDLE';
+    if (frameData.action === 'single_tap') {
+      lastTapAt = Date.now();
+      if (isWindowWatched()) sendToWindow('cat-animation', { tap: frameData.frame === 'LEFT_PAW' ? 'left' : 'right' });
+    } else if (idle && isWindowWatched()) {
+      sendToWindow('cat-animation', { typing: false }); // The cat stops smiling as soon as it rests
+    }
+    if (uploadActive || !esp32SerialManager.getConnectionStatus().isConnected) return;
+    if (idle) {
+      catRests = true;
+      pawTapper.idle();
+    } else if (frameData.action === 'single_tap') {
+      // A break of one to three seconds makes the cat rest while the sparks stay switched on here. The cat's
+      // program forgets them when it rests, so it is told again with the first key after the break
+      if (catRests && sparksAreOn) esp32SerialManager.sendQuietly('KEYPRESS_EFFECTS_ON', 'high');
+      catRests = false;
+      pawTapper.tap(frameData.frame);
     }
   });
   
@@ -412,105 +718,6 @@ function setupEventForwarding() {
   //     esp32SerialManager.sendCommand(`WPM:${wpm}`, 'low'); // Lower priority since display-only
   //   }
   // }, 1000); // DISABLED: WPM display updates interfering with keypress animations
-  
-  // Track last sent configuration to avoid flooding ESP32
-  let lastSentConfig = '';
-  
-  // Function to send enhanced stats to ESP32 using dynamic protocol
-  function sendEnhancedStatsToESP32(stats) {
-    
-    try {
-
-      
-      // Send configuration ONLY when it actually changes
-      const configString = currentStatsConfig.join(',');
-      if (configString !== lastSentConfig) {
-        esp32SerialManager.sendCommand(`STATS_CONFIG:${configString}`);
-        lastSentConfig = configString;
-        console.log('📡 Sent new STATS_CONFIG to ESP32:', configString);
-      }
-      
-      // Prepare stat values in the order of configuration
-      const values = currentStatsConfig.map(statType => {
-        let value = 0;
-        switch(statType) {
-          case 'cpu':
-            value = Math.round(stats.cpu?.usage || 0);
-            break;
-          case 'cpu_temp':
-            value = Math.round(stats.cpu?.temperature || 0);
-            break;
-          case 'memory':
-          case 'ram':
-            value = Math.round(stats.memory?.usage || 0);
-            break;
-          case 'gpu':
-            value = Math.round(stats.gpu?.usage || 0);
-            break;
-          case 'gpu_temp':
-            value = Math.round(stats.gpu?.temperature || 0);
-            break;
-          // Removed storage, network, and uptime cases - not used in LHM 5-metric configuration
-          default:
-            value = 0;
-        }
-        // DEBUG: Log each stat extraction
-
-        return value;
-      });
-      
-      // Send data only if no upload is active
-      if (!uploadActive) {
-        const dataString = values.join(',');
-        esp32SerialManager.sendCommand(`STATS_DATA:${dataString}`);
-      }
-      
-    } catch (error) {
-      console.error('❌ Failed to send enhanced stats to ESP32:', error);
-    }
-  }
-
-  // SINGLE PAW TAP: One keypress = immediate paw down + paw up sequence
-  function sendAnimationFrame(frameData, isIdle = false) {
-    try {
-      if (isIdle || frameData.frame === 'IDLE') {
-        // Just send idle command
-        esp32SerialManager.sendCommand('PAW_IDLE', 'high');
-        console.log(`🎬 IDLE: Both paws up`);
-        return;
-      }
-
-      if (frameData.action === 'single_tap') {
-        // Send immediate paw tap sequence: paw down then paw up
-        const frame = frameData.frame;
-        let pawDownCommand, pawDownMsg;
-        
-        switch(frame) {
-          case 'LEFT_PAW':
-            pawDownCommand = 'PAW_FRAME:0'; // Left paw down
-            pawDownMsg = 'LEFT PAW';
-            break;
-          case 'RIGHT_PAW':
-            pawDownCommand = 'PAW_FRAME:2'; // Right paw down
-            pawDownMsg = 'RIGHT PAW';
-            break;
-        }
-        
-        // Send paw down immediately
-        esp32SerialManager.sendCommand(pawDownCommand, 'high');
-        console.log(`🎬 ${pawDownMsg} TAP: Down`);
-        
-        // Send paw up after a brief visible delay (makes tap visible)
-        setTimeout(() => {
-          esp32SerialManager.sendCommand('PAW_FRAME:1', 'high'); // Both paws up
-          console.log(`🎬 ${pawDownMsg} TAP: Up (complete)`);
-        }, 200); // 200ms delay for more visible tap
-      }
-      
-    } catch (error) {
-      console.error('❌ Failed to send animation frame:', error);
-    }
-  }
   
   // Auto-start monitoring when app is ready
   setTimeout(async () => {
@@ -574,184 +781,10 @@ function setupEventForwarding() {
   });
 }
 
-// ===== LHM (LibreHardwareMonitor) Process Management =====
-
-/**
- * Check if LHM is available via WMI namespace
- */
-async function checkLHMAvailability() {
-  for (const namespace of LHM_CONFIG.wmiNamespaces) {
-    const available = await new Promise((resolve) => {
-      const psScript = `
-        try {
-          # Check if LHM process is running
-          $process = Get-Process -Name "LibreHardwareMonitor" -ErrorAction Stop
-          
-          # Check if WMI data is available
-          $sensors = Get-WmiObject -Namespace "${namespace}" -Class Sensor -ErrorAction Stop | Select-Object -First 1
-          
-          if ($sensors) {
-            Write-Output "available"
-          } else {
-            Write-Output "unavailable"
-          }
-        } catch {
-          Write-Output "unavailable"
-        }
-      `;
-      
-      execFile('powershell', ['-NoProfile', '-Command', psScript], {
-        windowsHide: true,
-        timeout: LHM_CONFIG.healthCheckTimeoutMs
-      }, (error, stdout, stderr) => {
-        const isAvailable = stdout && stdout.trim() === 'available';
-        if (LHM_CONFIG.debugMode) {
-          console.log(`🔍 LHM availability check for ${namespace}:`, isAvailable ? 'AVAILABLE' : 'UNAVAILABLE');
-          console.log('🔍 LHM check stdout:', stdout?.trim() || '[empty]');
-          if (error) console.log('🔍 LHM check error:', error.message);
-        }
-        resolve(isAvailable);
-      });
-    });
-
-    if (available) {
-      activeLhmNamespace = namespace;
-      return true;
-    }
-  }
-
-  return false;
-}
-
-/**
- * Start LHM if needed and available
- */
-async function startLHMIfNeeded() {
-  try {
-    // Check if LHM is already running
-    const isAvailable = await checkLHMAvailability();
-    if (isAvailable) {
-      console.log('✅ LHM already running and available');
-      lhmProcessManager.isAvailable = true;
-      lhmProcessManager.isRunning = true;
-      return true;
-    }
-    
-    // Determine bundled LHM path (packaged uses resourcesPath, dev uses build/)
-    const base = app.isPackaged ? process.resourcesPath : path.join(__dirname, 'build');
-    const lhmPath = path.join(base, 'LibreHardwareMonitor', 'LibreHardwareMonitor.exe');
-    
-    if (LHM_CONFIG.debugMode) {
-      console.log('🔍 LHM path resolution:', { resourcesPath, lhmPath, isDev: !process.resourcesPath });
-    }
-    
-    // Check if bundled LHM exists
-    if (!fs.existsSync(lhmPath)) {
-      console.warn('⚠️ LHM not bundled at:', lhmPath);
-      console.warn('⚠️ User must install LHM manually for temperature/GPU monitoring');
-      return false;
-    }
-    
-    console.log('🚀 Starting bundled LHM:', lhmPath);
-    
-    // Spawn LHM process
-    const lhmProcess = spawn(lhmPath, [], {
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: true
-    });
-    
-    lhmProcess.on('error', (error) => {
-      console.error('❌ LHM process error:', error);
-      lhmProcessManager.isRunning = false;
-    });
-    
-    lhmProcess.on('exit', (code) => {
-      console.log('ℹ️ LHM process exited with code:', code);
-      lhmProcessManager.isRunning = false;
-      lhmProcessManager.childProcess = null;
-    });
-    
-    // Store reference if we should terminate on quit
-    if (LHM_CONFIG.terminateOnQuit) {
-      lhmProcessManager.childProcess = lhmProcess;
-    } else {
-      lhmProcess.unref(); // Allow app to exit without waiting for LHM
-    }
-    
-    lhmProcessManager.isRunning = true;
-    
-    // Wait for LHM to initialize
-    console.log('⏳ Waiting for LHM to initialize...');
-    for (let i = 0; i < 10; i++) {
-      await new Promise(resolve => setTimeout(resolve, 500));
-      const isNowAvailable = await checkLHMAvailability();
-      if (isNowAvailable) {
-        console.log('✅ LHM started and sensors available');
-        lhmProcessManager.isAvailable = true;
-        return true;
-      }
-    }
-    
-    console.warn('⚠️ LHM started but sensors not available within timeout');
-    return false;
-    
-  } catch (error) {
-    console.error('❌ Failed to start LHM:', error);
-    return false;
-  }
-}
-
-/**
- * Stop LHM if we started it
- */
-async function stopLHMIfWeStartedIt() {
-  if (LHM_CONFIG.terminateOnQuit && lhmProcessManager.childProcess) {
-    try {
-      console.log('🛑 Terminating LHM process...');
-      // Use SIGINT for cross-platform compatibility (SIGTERM is problematic on Windows)
-      lhmProcessManager.childProcess.kill('SIGINT');
-      lhmProcessManager.childProcess = null;
-      lhmProcessManager.isRunning = false;
-      lhmProcessManager.isAvailable = false;
-    } catch (error) {
-      console.error('❌ Failed to terminate LHM:', error);
-    }
-  } else {
-    console.log('ℹ️ Leaving LHM running as configured');
-  }
-}
-
-/**
- * Initialize LHM integration
- */
-async function initializeLHM() {
-  try {
-    console.log('🔧 Initializing LHM integration...');
-    
-    if (!LHM_CONFIG.autoStart) {
-      console.log('ℹ️ LHM auto-start disabled, checking availability only');
-      lhmProcessManager.isAvailable = await checkLHMAvailability();
-      return;
-    }
-    
-    const success = await startLHMIfNeeded();
-    if (success) {
-      console.log('✅ LHM integration initialized successfully');
-    } else {
-      console.log('⚠️ LHM integration failed - will use systeminformation fallback');
-    }
-    
-  } catch (error) {
-    console.error('❌ LHM initialization error:', error);
-    lhmProcessManager.isAvailable = false;
-  }
-}
-
 // App event handlers
 app.whenReady().then(async () => {
-  // Elevate entire app on Windows for reliable sensors
-  if (process.platform === 'win32') {
+  // Elevate entire app on Windows for reliable sensors. A copy that only carries the wish to quit needs no rights
+  if (process.platform === 'win32' && !process.argv.includes(QUIT_ARG)) {
     try {
       const isAdmin = await new Promise((resolve) => {
         execFile('powershell', ['-NoProfile','-Command', '([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)'], { windowsHide: true }, (e, stdout) => {
@@ -768,44 +801,53 @@ app.whenReady().then(async () => {
       console.error('Elevation check failed:', e);
     }
   }
-  // Initialize LHM before other modules if enabled
-  if (LHM_CONFIG.enabled && process.platform === 'win32') {
-    await initializeLHM();
+
+  // Two copies would fight over the cat's port. Checked only now because the copy
+  // without administrator rights starts a second one above before it quits.
+  if (!app.requestSingleInstanceLock()) {
+    return app.quit();
   }
-  
+  // Nothing was running: there is nobody to tell, and this copy must not start the app
+  if (process.argv.includes(QUIT_ARG)) {
+    return app.quit();
+  }
+  app.on('second-instance', (_event, argv) => {
+    if (argv.includes(QUIT_ARG)) {
+      if (staysForCatUpdate()) return;
+      isQuitting = true; // Or closing the window would only send it to the tray
+      app.quit();
+      return;
+    }
+    if (!argv.includes(HIDDEN_ARG)) showWindow();
+  });
+
   // Initialize modules first
   initializeModules();
   
-  // Create UI
-  createWindow();
+  // Create UI. Started with Windows, the app stays in the tray and builds its window only when asked
+  if (process.argv.includes(HIDDEN_ARG)) windowParkedInTray = true;
+  else createWindow();
   createTray();
 
+  autoConnector.start();
+  startClockSync();
+
   // Handle app activation (macOS)
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
-    } else if (mainWindow) {
-      mainWindow.show();
-    }
-  });
+  app.on('activate', showWindow);
 });
 
 // Quit when all windows are closed
 app.on('window-all-closed', () => {
-  // On macOS, keep app running even when all windows are closed
-  if (process.platform !== 'darwin') {
+  // On macOS, keep app running even when all windows are closed.
+  // Elsewhere too, when the window was only closed to save memory while the app sits in the tray
+  if (process.platform !== 'darwin' && !windowParkedInTray) {
     app.quit();
   }
 });
 
 // Handle app quit
-app.on('before-quit', async () => {
+app.on('before-quit', () => {
   isQuitting = true;
-  
-  // Stop LHM if we started it
-  if (LHM_CONFIG.enabled && process.platform === 'win32') {
-    await stopLHMIfWeStartedIt();
-  }
 });
 
 // Security: Prevent new window creation
@@ -818,6 +860,13 @@ app.on('web-contents-created', (event, contents) => {
 // =============================================================================
 // IPC HANDLERS - Bridge between renderer and backend modules
 // =============================================================================
+
+// A window that was just built asks what it was opened for
+ipcMain.handle('window-ready', () => {
+  const openSettings = settingsRequested;
+  settingsRequested = false;
+  return { openSettings };
+});
 
 // App Info Handlers
 ipcMain.handle('get-app-version', () => {
@@ -841,21 +890,24 @@ ipcMain.handle('get-serial-ports', async () => {
   }
 });
 
+ipcMain.handle('get-connection-status', () => lastConnectionStatus);
+ipcMain.handle('get-cat-update', () => getCatUpdate());
+ipcMain.on('get-language', (event) => { event.returnValue = { language: language(), choice: languageChoice() }; });
+ipcMain.handle('set-language', (_event, choice) => {
+  if (!settingsManager || !LANGUAGES.includes(choice)) return { language: language(), choice: languageChoice() };
+  settingsManager.set('language', choice);
+  if (tray) updateTrayMenu(); // The menu by the clock speaks the language too
+  return { language: language(), choice };
+});
+ipcMain.handle('start-cat-update', (_event, port) => updateCat(port));
+ipcMain.handle('answer-cat-update', (_event, yes) => { answerCatUpdate?.(yes === true); });
+
 ipcMain.handle('connect-to-device', async (event, port) => {
   try {
-    if (!esp32SerialManager) {
+    if (!autoConnector) {
       throw new Error('Serial manager not initialized');
     }
-    
-    const esp32Settings = settingsManager.getESP32Settings();
-    const result = await esp32SerialManager.connectToDevice(port, esp32Settings);
-    
-    // Save successful port for auto-connect
-    if (result.success) {
-      settingsManager.saveLastUsedPort(port);
-    }
-    
-    return result;
+    return await autoConnector.connect(port);
   } catch (error) {
     console.error('Connect to device error:', error);
     throw error;
@@ -864,10 +916,10 @@ ipcMain.handle('connect-to-device', async (event, port) => {
 
 ipcMain.handle('disconnect-device', async () => {
   try {
-    if (!esp32SerialManager) {
+    if (!autoConnector) {
       throw new Error('Serial manager not initialized');
     }
-    return await esp32SerialManager.disconnect();
+    return await autoConnector.disconnect();
   } catch (error) {
     console.error('Disconnect device error:', error);
     throw error;
@@ -928,13 +980,6 @@ ipcMain.handle('start-monitoring', async () => {
     
     if (result.success) {
       monitoringActive = true;
-      
-      // Send time updates every minute
-      setInterval(async () => {
-        if (esp32SerialManager && esp32SerialManager.getConnectionStatus().isConnected) {
-          await esp32SerialManager.sendTimeUpdate();
-        }
-      }, 60000);
     }
     
     return result;
@@ -957,30 +1002,6 @@ ipcMain.handle('stop-monitoring', async () => {
   } catch (error) {
     console.error('Stop monitoring error:', error);
     throw error;
-  }
-});
-
-ipcMain.handle('sync-time-now', async (_event, timeString) => {
-  try {
-    if (!esp32SerialManager) {
-      throw new Error('Serial manager not initialized');
-    }
-
-    const { isConnected } = esp32SerialManager.getConnectionStatus();
-    if (!isConnected) {
-      return { success: false, error: 'ESP32 not connected' };
-    }
-
-    if (typeof timeString === 'string' && timeString.length === 5 && timeString.includes(':')) {
-      await esp32SerialManager.sendCommand(`TIME:${timeString}`);
-    } else {
-      await esp32SerialManager.sendTimeUpdate();
-    }
-
-    return { success: true };
-  } catch (error) {
-    console.error('Sync time error:', error);
-    return { success: false, error: error.message };
   }
 });
 
@@ -1007,6 +1028,14 @@ ipcMain.handle('stop-keyboard-monitoring', async () => {
     console.error('Stop keyboard monitoring error:', error);
     throw error;
   }
+});
+
+ipcMain.handle('get-color-card', () => ({ pixels: cardPixels().toString('base64'), shown: colorCardShown, offered: process.argv.includes(COLOR_CARD_ARG) }));
+ipcMain.handle('show-color-card', (_event, show) => showColorCard(show === true));
+
+ipcMain.handle('get-typing-log', () => {
+  const now = Date.now();
+  return { ...typingLog.summary(now), choice: typingOnCat, onCat: typingLog.forCat(typingOnCat, lastWpm, now) };
 });
 
 ipcMain.handle('get-typing-stats', async () => {
@@ -1046,7 +1075,11 @@ ipcMain.handle('get-settings', async () => {
     if (!settingsManager) {
       throw new Error('Settings manager not initialized');
     }
-    return settingsManager.getAllSettings();
+    return {
+      ...settingsManager.getAllSettings(),
+      display: settingsManager.getDisplaySettings(),
+      activeStats: currentStatsConfig
+    };
   } catch (error) {
     console.error('Get settings error:', error);
     throw error;
@@ -1156,24 +1189,8 @@ ipcMain.handle('apply-appearance', async (event, appearance) => {
     const conn = esp32SerialManager.getConnectionStatus();
     if (!conn || !conn.isConnected) return { success: false, error: 'ESP32 not connected' };
 
-    const requestedSkin = appearance?.skin || 'stock';
-    const allowedSkin = sanitizeSkinForCurrentTier(requestedSkin);
-    if (allowedSkin === null) {
-      return { success: false, error: 'Skin locked for your tier' };
-    }
-    const element = (appearance?.element || '').trim().toLowerCase();
-
-    if (allowedSkin === 'stock' || allowedSkin === 'off') {
-      await esp32SerialManager.sendCommand('SKIN:STOCK', 'high');
-    } else {
-      await esp32SerialManager.sendCommand(`SKIN:${allowedSkin}`, 'high');
-    }
-
-    if (!element) {
-      await esp32SerialManager.sendCommand('ELEMENT:OFF', 'high');
-    } else {
-      await esp32SerialManager.sendCommand(`ELEMENT:${element}`, 'high');
-    }
+    await sendAppearanceToDevice(appearance);
+    colorCardShown = false; // A fur, outfit or pet was chosen: that is what the cat shows now
     return { success: true };
   } catch (error) {
     console.error('apply-appearance error:', error);
@@ -1184,19 +1201,14 @@ ipcMain.handle('apply-appearance', async (event, appearance) => {
 ipcMain.handle('save-appearance', async (event, appearance) => {
   try {
     if (!settingsManager) throw new Error('Settings manager not initialized');
-    const requestedSkin = appearance?.skin || 'stock';
-    const allowedSkin = sanitizeSkinForCurrentTier(requestedSkin) || 'stock';
-    const element = (appearance?.element || '').trim().toLowerCase();
     settingsManager.set('appearance', {
-      skin: allowedSkin,
-      element,
+      skin: normalizeSkinName(appearance?.skin),
+      element: (appearance?.element || '').trim().toLowerCase(),
+      pet: normalizePet(appearance?.pet),
+      petColor: normalizePetColor(appearance?.petColor),
       rememberOnStartup: appearance?.rememberOnStartup !== false
     });
-    return {
-      success: true,
-      skin: allowedSkin,
-      downgraded: normalizeSkinName(requestedSkin) !== allowedSkin
-    };
+    return { success: true };
   } catch (error) {
     console.error('save-appearance error:', error);
     return { success: false, error: error.message };
@@ -1206,141 +1218,60 @@ ipcMain.handle('save-appearance', async (event, appearance) => {
 ipcMain.handle('get-appearance', async () => {
   try {
     if (!settingsManager) throw new Error('Settings manager not initialized');
-    return settingsManager.get('appearance', { skin: 'stock', element: '', rememberOnStartup: true });
+    return settingsManager.getAppearance(); // Not the raw value: a fur or outfit that is gone falls back there
   } catch (error) {
     console.error('get-appearance error:', error);
     return { skin: 'stock', element: '', rememberOnStartup: true };
   }
 });
 
-ipcMain.handle('get-skin-access', async () => {
-  try {
-    if (!settingsManager) throw new Error('Settings manager not initialized');
-    const tier = settingsManager.getSkinTier();
-    return {
-      success: true,
-      tier,
-      allowedSkins: getAllowedSkinsForTier(tier),
-      maxTier: 3
-    };
-  } catch (error) {
-    console.error('get-skin-access error:', error);
-    return {
-      success: false,
-      tier: 1,
-      allowedSkins: getAllowedSkinsForTier(1),
-      maxTier: 3,
-      error: error.message
-    };
-  }
-});
+// The user's own outfits
+ipcMain.handle('get-outfits', () => outfitStore.list());
 
-ipcMain.handle('unlock-skin-tier', async (event, password) => {
+ipcMain.handle('save-outfit', async (event, outfit) => {
   try {
-    if (!settingsManager) throw new Error('Settings manager not initialized');
-    const normalized = (password || '').toString().trim().toLowerCase();
-    const desiredTier = SKIN_PASSWORDS[normalized];
-    if (!desiredTier) {
-      return { success: false, error: 'Invalid password' };
+    const saved = outfitStore.save(outfit);
+    // Show the change right away when the cat is wearing it
+    const appearance = settingsManager.getAppearance();
+    if (appearance.element === OWN_OUTFIT + saved.id && esp32SerialManager.getConnectionStatus().isConnected) {
+      await sendAppearanceToDevice(appearance);
     }
-    const currentTier = settingsManager.getSkinTier();
-    if (desiredTier > currentTier) {
-      settingsManager.setSkinTier(desiredTier);
-    }
-    const newTier = settingsManager.getSkinTier();
-    return {
-      success: true,
-      tier: newTier,
-      allowedSkins: getAllowedSkinsForTier(newTier),
-      maxTier: 3,
-      upgraded: newTier > currentTier
-    };
+    return { success: true, outfit: saved };
   } catch (error) {
-    console.error('unlock-skin-tier error:', error);
+    console.error('Failed to save the outfit:', error);
     return { success: false, error: error.message };
   }
 });
 
+ipcMain.handle('remove-outfit', (event, id) => outfitStore.remove(id));
+
 // Enhanced Settings Handler for Dynamic Stats
-ipcMain.handle('apply-enhanced-settings', async (event, settings) => {
+ipcMain.handle('apply-enhanced-settings', async (event, rawSettings) => {
   try {
-    console.log('🎛️ Applying enhanced settings received');
-    
-    const brightness =
-      typeof settings?.brightness === 'number'
-        ? Math.min(100, Math.max(0, Math.round(settings.brightness)))
-        : null;
-    const autoDimTimeout =
-      typeof settings?.autoDimTimeout === 'number'
-        ? Math.min(240, Math.max(0, Math.round(settings.autoDimTimeout)))
-        : null;
-    const persistSettings = settings?.persist === true;
+    if (!settingsManager) throw new Error('Settings manager not initialized');
+    const settings = normalizeDisplaySettings(rawSettings);
 
-    // Update stats configuration
-    if (settings.selectedStats && Array.isArray(settings.selectedStats)) {
-      const oldConfig = [...currentStatsConfig];
+    if (!settingsManager.saveDisplaySettings(settings)) {
+      throw new Error('Could not write the settings file');
+    }
+    if (settings.selectedStats) {
       currentStatsConfig = settings.selectedStats;
-      console.log('📊 Stats config changed from', oldConfig, 'to', currentStatsConfig);
-      
-      // Send configuration to ESP32 if connected
-      if (esp32SerialManager && esp32SerialManager.getConnectionStatus().isConnected) {
-        const configString = currentStatsConfig.join(',');
-        console.log('📡 Sending STATS_CONFIG to ESP32:', configString);
-        
-        try {
-          await esp32SerialManager.sendCommand(`STATS_CONFIG:${configString}`);
-          console.log('✅ Successfully sent stats configuration to ESP32');
-          
-          // Immediately send current stats if available
-          if (lastEnhancedStats && currentStatsConfig.length > 0) {
-            console.log('📊 Immediately sending current enhanced stats...');
-            sendEnhancedStatsToESP32(lastEnhancedStats);
-          }
-        } catch (error) {
-          console.error('❌ Failed to send STATS_CONFIG to ESP32:', error);
-        }
-      } else {
-        console.log('⚠️ ESP32 not connected - stats configuration will be sent when connected');
-        console.log('🔍 Connection status:', esp32SerialManager?.getConnectionStatus());
-      }
     }
-    
-    // Apply basic display settings
-    if (esp32SerialManager && esp32SerialManager.getConnectionStatus().isConnected) {
-      if (settings.showWpm !== undefined) {
-        await esp32SerialManager.sendCommand(`DISPLAY_WPM:${settings.showWpm ? 'ON' : 'OFF'}`);
-      }
-      if (settings.showTime !== undefined) {
-        await esp32SerialManager.sendCommand(`DISPLAY_TIME:${settings.showTime ? 'ON' : 'OFF'}`);
-      }
-      if (settings.timeFormat !== undefined) {
-        await esp32SerialManager.sendCommand(`TIME_FORMAT:${settings.timeFormat}`);
-      }
-      if (settings.sleepTimeout !== undefined) {
-        await esp32SerialManager.sendCommand(`SLEEP_TIMEOUT:${settings.sleepTimeout}`);
-      }
-      if (brightness !== null) {
-        await esp32SerialManager.sendCommand(`BRIGHTNESS:${brightness}%`);
-      }
-      if (autoDimTimeout !== null) {
-        const timeoutValue = autoDimTimeout === 0 ? 'OFF' : String(autoDimTimeout);
-        await esp32SerialManager.sendCommand(`BRIGHTNESS_DIM_TIMEOUT:${timeoutValue}`);
-      }
+    if (settings.typingOnCat) {
+      typingOnCat = settings.typingOnCat;
+      showTypingLog();
     }
-    
-    if (persistSettings && settingsManager) {
-      if (brightness !== null) {
-        settingsManager.set('displayBrightness', brightness);
-      }
-      if (autoDimTimeout !== null) {
-        settingsManager.set('autoDimTimeout', autoDimTimeout);
+
+    if (esp32SerialManager?.getConnectionStatus().isConnected) {
+      try {
+        await sendDisplaySettingsToDevice(settings);
+        sendEnhancedStatsToESP32(lastEnhancedStats);
+        saveSettingsOnBoardSoon();
+      } catch (error) {
+        console.error('Settings are saved and will be sent after reconnecting:', error);
       }
     }
 
-    if (persistSettings && esp32SerialManager && esp32SerialManager.getConnectionStatus().isConnected) {
-      await esp32SerialManager.sendCommand('SAVE_SETTINGS');
-    }
-    
     return { success: true };
   } catch (error) {
     console.error('❌ Failed to apply enhanced settings:', error);
@@ -1348,26 +1279,19 @@ ipcMain.handle('apply-enhanced-settings', async (event, settings) => {
   }
 });
 
-// LHM Status Handler
-ipcMain.handle('get-lhm-status', async (event) => {
-  try {
-    return {
-      isAvailable: lhmProcessManager.isAvailable,
-      isRunning: lhmProcessManager.isRunning,
-      consecutiveFailures: lhmProcessManager.consecutiveFailures,
-      namespace: activeLhmNamespace
-    };
-  } catch (error) {
-    console.error('Get LHM status error:', error);
-    return {
-      isAvailable: false,
-      isRunning: false,
-      consecutiveFailures: 999,
-      namespace: null
-    };
-  }
+// Start with Windows
+ipcMain.handle('get-autostart', () => autostartEnabled);
+
+ipcMain.handle('set-autostart', async (event, enabled) => {
+  await setAutostart(enabled === true);
+  return autostartEnabled;
 });
 
+// Whether the temperature sensors can be read
+ipcMain.handle('get-sensor-status', () => {
+  const { cpuTemperature, gpuTemperature } = sensorReader?.latest() || {};
+  return { cpu: typeof cpuTemperature === 'number', gpu: typeof gpuTemperature === 'number' };
+});
 
 // Cleanup on app quit
 app.on('before-quit', async () => {
@@ -1383,7 +1307,10 @@ app.on('before-quit', async () => {
       await keyboardMonitor.stopMonitoring();
     }
     
+    typingLog?.flush();
+
     // Disconnect ESP32
+    autoConnector?.stop();
     if (esp32SerialManager && esp32SerialManager.getConnectionStatus().isConnected) {
       await esp32SerialManager.disconnect();
     }

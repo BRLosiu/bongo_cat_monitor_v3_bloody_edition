@@ -1,6 +1,17 @@
 // Using node-global-key-listener for global keyboard monitoring
 const { GlobalKeyboardListener } = require('node-global-key-listener');
 
+// Longest wait before the system starts repeating a held key is about 1 second
+const KEY_REPEAT_WINDOW_MS = 1100;
+
+const MODIFIER_KEYS = new Set([
+    'LEFT CTRL', 'RIGHT CTRL', 'LEFT ALT', 'RIGHT ALT',
+    'LEFT SHIFT', 'RIGHT SHIFT', 'LEFT META', 'RIGHT META',
+    'CAPS LOCK', 'FN'
+]);
+// Keys that take typed text back
+const CORRECTION_KEYS = new Set(['BACKSPACE', 'DELETE']);
+
 /**
  * Keyboard Monitor for WPM Calculation
  * Tracks typing activity and calculates words per minute
@@ -19,6 +30,9 @@ class KeyboardMonitor {
         this.wpmTimer = null;
         
         // Typing session data
+        this.keysPressed = 0; // Since the app was started; restarting the listener does not clear it
+        this.lastEmittedStats = null;
+        this.lastEmittedAt = 0;
         this.currentSession = {
             startTime: null,
             totalKeystrokes: 0,
@@ -39,8 +53,8 @@ class KeyboardMonitor {
         this.lastAnimationFrame = 'LEFT_PAW';
         this.animationIdleTimeout = 1000; // Return to idle after 1 second
         
-        // PREVENT HELD KEY REPEATS: Simple cooldown system
-        this.keyRepeatCooldown = new Map(); // Prevent rapid repeated triggers
+        // Keys currently held down, with the time of their latest DOWN event
+        this.heldKeys = new Map();
         
         // CONTINUOUS TYPING DURATION TRACKING for effects and happy face
         this.continuousTypingStartTime = null; // When current continuous session started
@@ -87,12 +101,8 @@ class KeyboardMonitor {
                 this.keyboardListener = new GlobalKeyboardListener();
                 
                 // Add event listener for key down and up events
-                this.keyboardListener.addListener((event, name) => {
-                    if (event.state === 'DOWN') {
-                        this.handleKeyDown({ name });
-                    } else if (event.state === 'UP') {
-                        this.handleKeyUp({ name });
-                    }
+                this.keyboardListener.addListener((event) => {
+                    this.handleKeyEvent(event);
                 });
                 
 
@@ -250,8 +260,7 @@ class KeyboardMonitor {
         
         // Add a keystroke to the buffer
         this.keystrokes.push({
-            timestamp: now,
-            key: 'MANUAL_INPUT'
+            timestamp: now
         });
         
         // Update session data
@@ -268,76 +277,45 @@ class KeyboardMonitor {
     }
 
     /**
-     * Handle key down event - PREVENT HELD KEY REPEATS
+     * Handle a key event from the global listener.
+     * Each key is tracked on its own, so overlapping keys all count.
      */
-    handleKeyDown(keyEvent) {
-        try {
-            const now = Date.now();
-            
-            // Filter out non-typing keys (modifiers, function keys, etc.)
-            const typingKeyResult = this.getTypingKey(keyEvent);
-            if (!typingKeyResult || typingKeyResult === null || typingKeyResult === false) {
-                return;
-            }
-
-            // SIMPLE COOLDOWN: Just prevent rapid repeated presses of the same key
-            const lastTrigger = this.keyRepeatCooldown.get(typingKeyResult) || 0;
-            if (now - lastTrigger < 100) { // 100ms cooldown per key (shorter)
-                console.log(`🚫 Key "${typingKeyResult}" blocked - too rapid (${now - lastTrigger}ms)`);
-                return;
-            }
-            this.keyRepeatCooldown.set(typingKeyResult, now);
-
-            console.log(`✅ Key "${typingKeyResult}" accepted`);
-            
-            // Process the key press
-            this.handleKeyPress(keyEvent, now);
-
-        } catch (error) {
-            console.error('Error handling key down:', error);
+    handleKeyEvent({ name, state } = {}, now = Date.now()) {
+        if (!this.isCountedKey(name)) {
+            return;
         }
-    }
 
-    /**
-     * Handle key up event - CLEAR COOLDOWN FASTER
-     */
-    handleKeyUp(keyEvent) {
-        try {
-            // Filter out non-typing keys (modifiers, function keys, etc.)
-            const typingKeyResult = this.getTypingKey(keyEvent);
-            if (!typingKeyResult || typingKeyResult === null || typingKeyResult === false) {
-                return;
-            }
-
-            // Clear cooldown when key is released to allow immediate re-press
-            this.keyRepeatCooldown.delete(typingKeyResult);
-            console.log(`🔓 Key "${typingKeyResult}" released - cooldown cleared`);
-
-        } catch (error) {
-            console.error('Error handling key up:', error);
+        if (state === 'UP') {
+            this.heldKeys.delete(name);
+            return;
         }
+        if (state !== 'DOWN') {
+            return;
+        }
+
+        // While a key is held the system keeps repeating DOWN. A long gap instead means
+        // its UP event was lost (e.g. Win+L), so that DOWN is a new press.
+        const lastDown = this.heldKeys.get(name);
+        this.heldKeys.set(name, now);
+        if (lastDown !== undefined && now - lastDown < KEY_REPEAT_WINDOW_MS) {
+            return;
+        }
+
+        // For the typing statistics: that a key was pressed and whether it took something back. Never which key
+        this.eventEmitter.emit('key-counted', { time: now, isCorrection: CORRECTION_KEYS.has(name) });
+        this.handleKeyPress(now);
     }
 
     /**
      * Handle individual key press - IMMEDIATE RESPONSE LIKE PYTHON APP
      */
-    handleKeyPress(keyEvent, timestamp = null) {
+    handleKeyPress(now = Date.now()) {
         try {
-            const now = timestamp || Date.now();
-            
-            // Filter out non-typing keys (modifiers, function keys, etc.)
-            const typingKeyResult = this.getTypingKey(keyEvent);
-            if (!typingKeyResult) {
-                return;
-            }
-
-            // Record keystroke with the actual key name
-            this.keystrokes.push({
-                timestamp: now,
-                key: typingKeyResult
-            });
+            // Only the time is kept, never which key it was
+            this.keystrokes.push({ timestamp: now });
 
             // Update session data
+            this.keysPressed++;
             this.currentSession.totalKeystrokes++;
             this.currentSession.lastKeystrokeTime = now;
             
@@ -369,130 +347,11 @@ class KeyboardMonitor {
     }
 
     /**
-     * Get the typing key name if it's a valid typing key, otherwise return null
+     * Every key counts except modifiers on their own and mouse buttons
      */
-    getTypingKey(keyEvent) {
-        // Handle case where keyEvent might be an object without a name property
-        if (!keyEvent || typeof keyEvent !== 'object') {
-
-            return false;
-        }
-        
-        const nameObj = keyEvent.name;
-        
-        // Handle different name formats
-        let key = null;
-        
-        if (typeof nameObj === 'string') {
-            // Old format - simple string
-            key = nameObj;
-        } else if (typeof nameObj === 'object' && nameObj !== null) {
-            // New format - object with key states
-            // Find the key that is currently pressed (true value)
-            const pressedKeys = Object.entries(nameObj)
-                .filter(([keyName, isPressed]) => isPressed === true)
-                .map(([keyName]) => keyName);
-            
-            if (pressedKeys.length === 1) {
-                key = pressedKeys[0];
-            } else if (pressedKeys.length > 1) {
-                // Multiple keys pressed - could be valid (like Shift+A)
-                // For typing detection, we'll focus on the non-modifier key
-                const nonModifierKeys = pressedKeys.filter(k => !this.isModifierKey(k));
-                if (nonModifierKeys.length === 1) {
-                    key = nonModifierKeys[0];
-                } else {
-                    // Multiple non-modifier keys or complex combination - skip
-                    return false;
-                }
-            } else {
-                // No keys pressed (all false) - likely a release event
-                return false;
-            }
-        } else {
-
-            return false;
-        }
-        
-        // If no valid key found
-        if (!key || typeof key !== 'string') {
-            return false;
-        }
-        
-        const isTyping = this.isValidTypingKey(key);
-        
-        if (!isTyping) {
-            return null;
-        } else {
-            return key;
-        }
-    }
-
-    /**
-     * Check if key is a typing key (not modifier, function, or mouse key)
-     */
-    isTypingKey(keyEvent) {
-        return this.getTypingKey(keyEvent) !== null;
-    }
-
-    /**
-     * Helper method to check if a key is a modifier key
-     */
-    isModifierKey(key) {
-        const modifierKeys = [
-            'LEFT CTRL', 'RIGHT CTRL', 'LEFT ALT', 'RIGHT ALT',
-            'LEFT SHIFT', 'RIGHT SHIFT', 'LEFT META', 'RIGHT META',
-            'CTRL', 'ALT', 'SHIFT', 'META', 'CMD', 'COMMAND'
-        ];
-        return modifierKeys.includes(key);
-    }
-
-    /**
-     * Check if a key is a valid typing key
-     */
-    isValidTypingKey(key) {
-        // Exclude modifier keys
-        const modifierKeys = [
-            'LEFT CTRL', 'RIGHT CTRL', 'LEFT ALT', 'RIGHT ALT',
-            'LEFT SHIFT', 'RIGHT SHIFT', 'LEFT META', 'RIGHT META',
-            'CAPS LOCK', 'TAB', 'ESC', 'INSERT', 'DELETE',
-            'HOME', 'END', 'PAGE UP', 'PAGE DOWN',
-            'CTRL', 'ALT', 'SHIFT', 'META', 'CMD', 'COMMAND'
-        ];
-
-        // Exclude function keys
-        const functionKeys = [
-            'F1', 'F2', 'F3', 'F4', 'F5', 'F6',
-            'F7', 'F8', 'F9', 'F10', 'F11', 'F12'
-        ];
-
-        // Exclude arrow keys
-        const arrowKeys = ['UP', 'DOWN', 'LEFT', 'RIGHT'];
-        
-        // EXCLUDE MOUSE CLICKS - Enhanced detection
-        const mouseKeys = [
-            'MOUSE LEFT', 'MOUSE RIGHT', 'MOUSE MIDDLE',
-            'MOUSE 4', 'MOUSE 5', 'MOUSE WHEEL UP', 'MOUSE WHEEL DOWN',
-            'LEFT MOUSE', 'RIGHT MOUSE', 'MIDDLE MOUSE',
-            'MOUSE_LEFT', 'MOUSE_RIGHT', 'MOUSE_MIDDLE',
-            'LEFT BUTTON', 'RIGHT BUTTON', 'MIDDLE BUTTON',
-            'BUTTON 1', 'BUTTON 2', 'BUTTON 3', 'BUTTON 4', 'BUTTON 5'
-        ];
-
-        // Check if key should be excluded
-        const isModifier = modifierKeys.includes(key);
-        const isFunction = functionKeys.includes(key);
-        const isArrow = arrowKeys.includes(key);
-        const isMouse = mouseKeys.includes(key) || 
-                       (key.includes('MOUSE') || key.includes('BUTTON') || 
-                        key.includes('CLICK') || key.includes('SCROLL'));
-
-        // Additional safety check for numeric keys that might be mouse buttons
-        if (/^[0-9]+$/.test(key)) {
-            return false;
-        }
-
-        return !isModifier && !isFunction && !isArrow && !isMouse;
+    isCountedKey(name) {
+        return typeof name === 'string' && name !== '' &&
+            !MODIFIER_KEYS.has(name) && !name.startsWith('MOUSE');
     }
 
     /**
@@ -562,6 +421,7 @@ class KeyboardMonitor {
             // Emit typing stats with proper active state like Python app
             const statsData = {
                 wpm: wpm,
+                keysPressed: this.keysPressed,
                 totalKeystrokes: this.currentSession.totalKeystrokes,
                 sessionDuration: this.currentSession.startTime ? 
                     Math.round((now - this.currentSession.startTime) / 1000) : 0,
@@ -569,11 +429,13 @@ class KeyboardMonitor {
                 isActive: this.typingActive || wpm > 0 // Treat non-zero WPM as active
             };
             
-            // WPM troubleshooting can be enabled if needed
-            // if (this.typingActive || wpm > 0) {
-            //     console.log(`WPM: ${wmp}, Active: ${this.typingActive}, Keystrokes: ${this.keystrokes.length}`);
-            // }
-            
+            // This runs 12 times a second, but listeners only need to hear what changed.
+            // Once a second it is repeated anyway, so that the cat's screen never keeps a stale number
+            const signature = `${Math.round(wpm)}|${statsData.keysPressed}|${statsData.isActive}`;
+            if (signature === this.lastEmittedStats && now - this.lastEmittedAt < 1000) return;
+            this.lastEmittedStats = signature;
+            this.lastEmittedAt = now;
+
             this.eventEmitter.emit('typing-stats', statsData);
 
         } catch (error) {
@@ -789,8 +651,7 @@ class KeyboardMonitor {
         this.typingActive = false; // Reset typing state
         this.previousWPM = 0; // Reset WPM smoothing cache
         
-        // Clear key cooldown tracking
-        this.keyRepeatCooldown.clear();
+        this.heldKeys.clear();
         
         // Reset continuous typing tracking
         this.resetContinuousTyping();
@@ -807,6 +668,7 @@ class KeyboardMonitor {
         
         return {
             wpm: wpm,
+            keysPressed: this.keysPressed,
             totalKeystrokes: this.currentSession.totalKeystrokes,
             sessionDuration: this.currentSession.startTime ? 
                 Math.round((now - this.currentSession.startTime) / 1000) : 0,

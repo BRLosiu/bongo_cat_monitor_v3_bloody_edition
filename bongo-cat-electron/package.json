@@ -1,11 +1,12 @@
 {
   "name": "bongo-cat-electron",
-  "version": "1.0.0",
+  "version": "1.39.0",
   "description": "Cross-platform Bongo Cat desktop application for Mac and other platforms",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
     "dev": "electron . --dev",
+    "test": "node --test test/*.test.js",
     "build": "electron-builder",
     "build:mac": "electron-builder --mac",
     "build:win": "electron-builder --win",
@@ -39,7 +40,6 @@
     "icon": "assets/icons/icon.png",
     "asar": true,
     "asarUnpack": [
-      "build/LibreHardwareMonitor/**",
       "node_modules/node-global-key-listener/bin/**"
     ],
     "appId": "com.bongocat.electron",
@@ -80,8 +80,13 @@
           "from": "build/LibreHardwareMonitor",
           "to": "LibreHardwareMonitor",
           "filter": [
-            "**/*"
+            "LibreHardwareMonitorLib.dll",
+            "HidSharp.dll"
           ]
+        },
+        {
+          "from": "build/cat-update",
+          "to": "cat-update"
         }
       ]
     },

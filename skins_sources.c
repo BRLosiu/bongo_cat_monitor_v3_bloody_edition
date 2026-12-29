@@ -154,4 +154,88 @@
 #undef twopawsup
 #undef twopawsup_map
 
+// Orange cat skin: no faces of its own, it keeps the stock ones
+#define standardbody1 orange_standardbody1
+#define standardbody1_map orange_standardbody1_map
+#include "data/skins/orange cat/standardbody1.c"
+#undef standardbody1
+#undef standardbody1_map
 
+#define bodyeartwitch orange_bodyeartwitch
+#define bodyeartwitch_map orange_bodyeartwitch_map
+#include "data/skins/orange cat/bodyeartwitch.c"
+#undef bodyeartwitch
+#undef bodyeartwitch_map
+
+#define leftpawdown orange_leftpawdown
+#define leftpawdown_map orange_leftpawdown_map
+#include "data/skins/orange cat/leftpawdown.c"
+#undef leftpawdown
+#undef leftpawdown_map
+
+#define rightpawdown orange_rightpawdown
+#define rightpawdown_map orange_rightpawdown_map
+#include "data/skins/orange cat/rightpawdown.c"
+#undef rightpawdown
+#undef rightpawdown_map
+
+#define twopawsup orange_twopawsup
+#define twopawsup_map orange_twopawsup_map
+#include "data/skins/orange cat/twopawsup.c"
+#undef twopawsup
+#undef twopawsup_map
+
+// Dragon skin: its own faces and paws, so that no white shows under a paw
+#define standardbody1 dragon_standardbody1
+#define standardbody1_map dragon_standardbody1_map
+#include "data/skins/Dragon cat/standardbody1.c"
+#undef standardbody1
+#undef standardbody1_map
+
+#define bodyeartwitch dragon_bodyeartwitch
+#define bodyeartwitch_map dragon_bodyeartwitch_map
+#include "data/skins/Dragon cat/bodyeartwitch.c"
+#undef bodyeartwitch
+#undef bodyeartwitch_map
+
+#define stock_face dragon_stock_face
+#define stock_face_map dragon_stock_face_map
+#include "data/skins/Dragon cat/stock_face.c"
+#undef stock_face
+#undef stock_face_map
+
+#define happy_face dragon_happy_face
+#define happy_face_map dragon_happy_face_map
+#include "data/skins/Dragon cat/happy_face.c"
+#undef happy_face
+#undef happy_face_map
+
+#define blink_face dragon_blink_face
+#define blink_face_map dragon_blink_face_map
+#include "data/skins/Dragon cat/blink_face.c"
+#undef blink_face
+#undef blink_face_map
+
+#define sleepy_face dragon_sleepy_face
+#define sleepy_face_map dragon_sleepy_face_map
+#include "data/skins/Dragon cat/sleepy_face.c"
+#undef sleepy_face
+#undef sleepy_face_map
+
+#define leftpawdown dragon_leftpawdown
+#define leftpawdown_map dragon_leftpawdown_map
+#include "data/skins/Dragon cat/leftpawdown.c"
+#undef leftpawdown
+#undef leftpawdown_map
+
+#define rightpawdown dragon_rightpawdown
+#define rightpawdown_map dragon_rightpawdown_map
+#include "data/skins/Dragon cat/rightpawdown.c"
+#undef rightpawdown
+#undef rightpawdown_map
+
+#define twopawsup dragon_twopawsup
+#define twopawsup_map dragon_twopawsup_map
+#include "data/skins/Dragon cat/twopawsup.c"
+#undef twopawsup
+#undef twopawsup_map

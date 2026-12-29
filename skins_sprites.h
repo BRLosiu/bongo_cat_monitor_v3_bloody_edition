@@ -17,6 +17,22 @@
 #endif
 
 // Siamese skin assets
+extern const lv_img_dsc_t orange_standardbody1;
+extern const lv_img_dsc_t orange_bodyeartwitch;
+extern const lv_img_dsc_t orange_leftpawdown;
+extern const lv_img_dsc_t orange_rightpawdown;
+extern const lv_img_dsc_t orange_twopawsup;
+
+extern const lv_img_dsc_t dragon_standardbody1;
+extern const lv_img_dsc_t dragon_bodyeartwitch;
+extern const lv_img_dsc_t dragon_stock_face;
+extern const lv_img_dsc_t dragon_happy_face;
+extern const lv_img_dsc_t dragon_blink_face;
+extern const lv_img_dsc_t dragon_sleepy_face;
+extern const lv_img_dsc_t dragon_leftpawdown;
+extern const lv_img_dsc_t dragon_rightpawdown;
+extern const lv_img_dsc_t dragon_twopawsup;
+
 extern const lv_img_dsc_t siamese_standardbody1;
 extern const lv_img_dsc_t siamese_bodyeartwitch;
 extern const lv_img_dsc_t siamese_stock_face;
