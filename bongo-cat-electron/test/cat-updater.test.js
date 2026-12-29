@@ -238,7 +238,10 @@ test('the program packed for the installer is the one the project builds', () =>
     assert.ok(program.includes(Buffer.from('TYPING_OK')) && program.includes(Buffer.from('CHEER_OK')), 'and with the typing numbers and the cheering');
     assert.ok(program.includes(Buffer.from('ROOM_OK')), 'and with own colours of the wall and the desk');
     const real = new CatUpdater({ dir: folder, dataDir: os.tmpdir() });
-    assert.deepEqual(real.bundled(), { level: about.level, name: about.name });
+    // The packed upload tool is not kept in the repository (flasher\\build.cmd makes it): without it the app has
+    // nothing to offer, and that is all that can be checked about it here
+    const hasFlasher = fs.existsSync(path.join(folder, 'flasher', 'cat-flasher.exe'));
+    assert.deepEqual(real.bundled(), hasFlasher ? { level: about.level, name: about.name } : null);
     assert.equal(real.programIsWhole(), true);
     assert.equal(real.programIsWhole({ withParts: true }), true);
     // What a factory cat gets first: the author's start-up part and a division with room for the program
